@@ -2456,10 +2456,10 @@ index 000000000..39e59b04d
 +}  // namespace brave
 diff --git a/browser/net/storage_partition_proxy_service.cc b/browser/net/storage_partition_proxy_service.cc
 new file mode 100644
-index 000000000..2459272df
+index 000000000..d4b05327c
 --- /dev/null
 +++ b/browser/net/storage_partition_proxy_service.cc
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,296 @@
 +// Copyright (c) 2026 The Brave Authors. All rights reserved.
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -2472,6 +2472,7 @@ index 000000000..2459272df
 +#include <string>
 +#include <utility>
 +
++#include "base/check.h"
 +#include "base/functional/bind.h"
 +#include "base/values.h"
 +#include "brave/browser/net/storage_partition_proxy_context.h"
@@ -2528,6 +2529,11 @@ index 000000000..2459272df
 +net::ProxyConfigWithAnnotation BlockedProxyConfig() {
 +  net::ProxyConfig blocked;
 +  blocked.proxy_rules().type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
++  const auto blocked_proxy = net::ProxyServer::FromSchemeHostAndPort(
++      net::ProxyServer::SCHEME_SOCKS5, "invalid.invalid",
++      static_cast<uint16_t>(1));
++  CHECK(blocked_proxy.is_valid());
++  blocked.proxy_rules().single_proxies.SetSingleProxyServer(blocked_proxy);
 +  blocked.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
 +  return net::ProxyConfigWithAnnotation(blocked, kUserProxyTrafficAnnotation);
 +}
