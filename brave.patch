@@ -893,6 +893,31 @@ index b807f39d9..e9ee7c51e 100644
        default:
          // These errors are not expected and should be fixed. Just display the
          // error code for debugging.
+diff --git a/chromium_src/chrome/browser/tab_contents/tab_util.cc b/chromium_src/chrome/browser/tab_contents/tab_util.cc
+index 41b55c4a8..0c084e01e 100644
+--- a/chromium_src/chrome/browser/tab_contents/tab_util.cc
++++ b/chromium_src/chrome/browser/tab_contents/tab_util.cc
+@@ -17,6 +17,13 @@
+       __VA_ARGS__,                    \
+       std::optional<content::StoragePartitionConfig> storage_partition_config)
+ 
++// Chromium returns nullptr on !ShouldAssignSiteForURL(url). A new blank
++// container tab must reach CreateForURL below or its partition is lost even
++// before the first navigation. Keep the early return for ordinary tabs.
++#define ShouldAssignSiteForURL(url) \
++  ShouldAssignSiteForURL(url) &&    \
++      !(storage_partition_config && (url).IsAboutBlank())
++
+ // Redirect CreateForURL to our helper which conditionally calls
+ // CreateForFixedStoragePartition when a StoragePartitionConfig is present,
+ // ensuring navigations respect the passed config.
+@@ -30,5 +37,6 @@
+ 
+ #if BUILDFLAG(ENABLE_CONTAINERS)
+ #undef CreateForURL
++#undef ShouldAssignSiteForURL
+ #undef GetSiteInstanceForNewTab
+ #endif  // BUILDFLAG(ENABLE_CONTAINERS)
 diff --git a/chromium_src/net/base/host_port_pair.cc b/chromium_src/net/base/host_port_pair.cc
 index 86e8cd420..499996adf 100644
 --- a/chromium_src/net/base/host_port_pair.cc

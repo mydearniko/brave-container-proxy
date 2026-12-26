@@ -254,13 +254,6 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             b.bring_to_front(); body_has(b, 'AUTH_BETA')
             a.evaluate("localStorage.setItem('testContainer', 'A')")
             b.evaluate("localStorage.setItem('testContainer', 'B')")
-            blank = cli_open(ctx, brave_exe, udd, name_a, 'about:blank')
-            blank.goto(canary.url)
-            body_has(blank, 'AUTH_ALPHA')
-            if blank.evaluate("localStorage.getItem('testContainer')") != 'A':
-                raise AssertionError('Blank tab did not inherit the saved container')
-            blank.close()
-            print('PASS: new about:blank tab retained the authenticated container', flush=True)
             settings = ctx.new_page(); open_settings(settings)
             expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
             edit_proxy(settings, name_b, good_b, '')
@@ -295,8 +288,12 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             open_settings(settings)
             expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
             a = cli_open(ctx, brave_exe, udd, name_a, canary.url + '?copied')
-            expect(a).to_have_url(re.compile(r'^chrome-error://'))
+            # The error document can display the original URL in location.href.
+            # Check the browser's committed frame, not just that displayed URL.
+            expect(a).to_have_url(re.compile(r'^chrome-error://|\?copied$'))
             a.wait_for_load_state()
+            if not a.url.startswith('chrome-error://'):
+                raise AssertionError(f'Expected an error page for copied credentials, got {a.url}')
             if server.attempts != attempts or canary.hits != baseline + 1:
                 raise AssertionError('Copied credential reached the proxy or origin on first load')
             expect_blocked(a, canary)
@@ -310,6 +307,28 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
         if saved['brave']['containers']['proxies'].get(ids[name_a]) != entry:
             raise AssertionError('Browser did not retain the copied test entry')
         print('PASS: copied credential blob blocked', flush=True)
+
+        # Restore the original ciphertext to test a clean launch into a blank
+        # container tab independently of restoration and the failed navigation.
+        saved['brave']['containers']['proxies'][ids[name_a]] = entries[0]
+        prefs_path.write_text(json.dumps(saved), encoding='utf-8')
+        ctx = launch(pw, brave_exe, udd)
+        try:
+            a = cli_open(ctx, brave_exe, udd, name_a, canary.url)
+            body_has(a, 'AUTH_ALPHA')
+            if a.evaluate("localStorage.getItem('testContainer')") != 'A':
+                raise AssertionError('Saved container missing before opening blank tab')
+            blank = cli_open(ctx, brave_exe, udd, name_a, 'about:blank')
+            expect(blank).to_have_url('about:blank')
+            blank.goto(canary.url)
+            if canary.hits != baseline + 1:
+                raise AssertionError('New about:blank container tab sent a direct request')
+            body_has(blank, 'AUTH_ALPHA')
+            if blank.evaluate("localStorage.getItem('testContainer')") != 'A':
+                raise AssertionError('Blank tab did not inherit the saved container')
+        finally:
+            ctx.close()
+        print('PASS: new about:blank tab retained the authenticated container', flush=True)
 
 def run_smoke(brave_exe: str) -> None:
     expect.set_options(timeout=20_000)
