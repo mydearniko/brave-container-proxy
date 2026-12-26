@@ -148,6 +148,15 @@ jobs:
           run-id: ${{ inputs.resume_run }}
           github-token: ${{ github.token }}
 
+      - name: Restore previously compiled Brave objects
+        id: warm
+        if: github.ref == 'refs/heads/main' && inputs.shard == '' && inputs.resume_run == '' && inputs.object_runs == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SNAPSHOT }}
+          key: brave-win-ae3cd857c10b-v1-${{ hashFiles('brave.patch', 'build.ps1') }}
+          restore-keys: brave-win-ae3cd857c10b-v1-
+
       - name: Fetch trusted Windows object archives
         if: inputs.object_runs != ''
         shell: pwsh
@@ -215,29 +224,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: Save Siso state and build products after interruption
-        id: save
-        if: ${{ failure() && inputs.shard == '' && steps.compile.outcome == 'failure' }}
-        shell: pwsh
-        run: |
-          Set-Location D:\bc-ae3cd857c10b\src\out
-          if (!(Test-Path Static\.siso_fs_state) -or !(Test-Path "$env:SNAPSHOT\inputs.jsonl")) {
-            throw 'No incremental state available'
-          }
-          Get-PSDrive C,D | Format-Table Name,Free,Used
-          7z a -t7z -mx=1 -mmt=4 -snl "$env:SNAPSHOT\Static.7z" Static
-          if ($LASTEXITCODE) { throw 'Checkpoint compression failed' }
-
-      - name: Transfer build products to the next Windows job
-        if: ${{ failure() && steps.save.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-objects
-          path: ${{ env.SNAPSHOT }}
-          if-no-files-found: error
-          retention-days: 2
-          compression-level: 0
-
       - name: Smoke test expanded BraveContainers.zip
         if: inputs.shard == ''
         id: smoke
@@ -294,3 +280,40 @@ jobs:
           path: ${{ runner.temp }}/brave-smoke-ui/*.png
           if-no-files-found: warn
           retention-days: 3
+
+      - name: Archive Siso state for the next Windows build
+        id: save
+        if: >-
+          !cancelled() && inputs.shard == '' &&
+          (steps.compile.outcome == 'failure' ||
+           (steps.compile.outcome == 'success' && github.ref == 'refs/heads/main' && steps.warm.outputs.cache-hit != 'true'))
+        shell: pwsh
+        run: |
+          Set-Location D:\bc-ae3cd857c10b\src\out
+          if (!(Test-Path Static\.siso_fs_state) -or !(Test-Path "$env:SNAPSHOT\inputs.jsonl")) {
+            throw 'No incremental state available'
+          }
+          Get-PSDrive C,D | Format-Table Name,Free,Used
+          7z a -t7z -mx=1 -mmt=4 -snl '-x!Static\dist' "$env:SNAPSHOT\Static.7z" Static
+          if ($LASTEXITCODE) { throw 'Checkpoint compression failed' }
+          $bytes = (Get-ChildItem $env:SNAPSHOT -File | Measure-Object Length -Sum).Sum
+          "Checkpoint size: $bytes bytes"
+          # Leave space for the cache action's wrapper archive within the free quota.
+          if ($bytes -le 9GB) { 'fits=true' >> $env:GITHUB_OUTPUT }
+
+      - name: Cache compiled objects for subsequent patch builds
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && steps.save.outputs.fits == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SNAPSHOT }}
+          key: brave-win-ae3cd857c10b-v1-${{ hashFiles('brave.patch', 'build.ps1') }}
+
+      - name: Transfer build products after interruption
+        if: ${{ failure() && steps.compile.outcome == 'failure' && steps.save.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-objects
+          path: ${{ env.SNAPSHOT }}
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
