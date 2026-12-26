@@ -3899,10 +3899,10 @@ index 000000000..efc8d0732
 +#endif  // BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_FACTORY_H_
 diff --git a/components/containers/core/browser/container_proxy.cc b/components/containers/core/browser/container_proxy.cc
 new file mode 100644
-index 000000000..d3649d9a1
+index 000000000..9460f8362
 --- /dev/null
 +++ b/components/containers/core/browser/container_proxy.cc
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,200 @@
 +// Copyright (c) 2026 The Brave Authors. All rights reserved.
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -3938,6 +3938,7 @@ index 000000000..d3649d9a1
 +constexpr std::string_view kSocks = "socks5://";
 +constexpr char kEndpoint[] = "endpoint";
 +constexpr char kAuth[] = "dpapi";
++constexpr char kBinding[] = "binding";
 +
 +// Parse only a single endpoint, never a proxy rules string or a fallback list.
 +net::ProxyServer ParseEndpoint(std::string_view uri) {
@@ -4045,6 +4046,7 @@ index 000000000..d3649d9a1
 +  }
 +  base::DictValue entry;
 +  entry.Set(kEndpoint, endpoint);
++  entry.Set(kBinding, base::StrCat({id, "\n", endpoint}));
 +  entry.Set(kAuth, base::Base64Encode(*encrypted));
 +  return base::Value(std::move(entry));
 +}
@@ -4073,10 +4075,13 @@ index 000000000..d3649d9a1
 +    return {};
 +  }
 +  const auto* endpoint = entry.GetDict().FindString(kEndpoint);
++  const auto* binding = entry.GetDict().FindString(kBinding);
 +  const auto* blob = entry.GetDict().FindString(kAuth);
 +  std::string encrypted;
-+  if (!endpoint || !endpoint->starts_with(kSocks) || !blob ||
-+      blob->size() > 24576 || !base::Base64Decode(*blob, &encrypted)) {
++  if (!endpoint || !binding ||
++      *binding != base::StrCat({id, "\n", *endpoint}) ||
++      !endpoint->starts_with(kSocks) || !blob || blob->size() > 24576 ||
++      !base::Base64Decode(*blob, &encrypted)) {
 +    return {};
 +  }
 +  auto server = ParseEndpoint(*endpoint);
