@@ -262,7 +262,7 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
         prefs_path.write_text(json.dumps(prefs), encoding='utf-8')
         ctx = launch(pw, brave_exe, udd)
         try:
-            a = cli_open(ctx, brave_exe, udd, name_a, 'about:blank')
+            a = cli_open(ctx, brave_exe, udd, name_a, canary.url)
             expect_blocked(a, canary, corrupt=True)
             if canary.hits != baseline + 1:
                 raise AssertionError('Unreadable credentials fell back to DIRECT')
