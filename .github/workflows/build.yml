@@ -11,6 +11,10 @@ on:
         type: string
   workflow_dispatch:
     inputs:
+      prepare_latest:
+        description: Prepare Chromium now, then build the latest main revision after sync
+        type: boolean
+        default: false
       resume_run:
         description: Optional ID of a previous build on main with a Windows checkpoint
         required: false
@@ -198,11 +202,31 @@ jobs:
           }
           'PARTIAL_OBJECTS=D:\partial' >> $env:GITHUB_ENV
 
-      - name: Prepare the link workspace while the compiler workers finish
-        if: inputs.object_runs != '' && inputs.resume_run == ''
+      - name: Prepare the workspace before fetching inputs
+        if: (inputs.object_runs != '' && inputs.resume_run == '') || inputs.prepare_latest
         shell: powershell
         run: |
+          if ('${{ inputs.prepare_latest }}' -eq 'true' -and '${{ github.ref == 'refs/heads/main' && !inputs.package_only && inputs.resume_run == '' && inputs.object_runs == '' }}' -ne 'true') {
+            throw 'Early preparation is only for a normal main-branch build'
+          }
           & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -SyncOnly
+
+      - name: Fetch updated patch and tests from main
+        if: inputs.prepare_latest
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record actual source revision
+        if: inputs.prepare_latest
+        shell: pwsh
+        run: |
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -or $revision -eq $env:GITHUB_SHA) { throw 'No new source revision on main' }
+          "Building main at $revision" >> $env:GITHUB_STEP_SUMMARY
+          "Building main at $revision"
 
       - name: Fetch trusted Windows object archives
         if: inputs.object_runs != ''
@@ -276,7 +300,7 @@ jobs:
             exit $LASTEXITCODE
           }
           $index = if ($env:SHARD) { [int]$env:SHARD } else { -1 }
-          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -Shard $index -ObjectParts $env:OBJECT_PARTS
+          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -Shard $index -ObjectParts $env:OBJECT_PARTS -Prepared:('${{ inputs.prepare_latest }}' -eq 'true')
 
       - name: Save distributed compiler outputs
         id: objects

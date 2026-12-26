@@ -6,6 +6,7 @@ param(
   [string]$ObjectParts = '',
   [switch]$GraphOnly,
   [switch]$SyncOnly,
+  [switch]$Prepared,
   [switch]$PackageOnly,
   [ValidateRange(-1, 25)]
   [int]$Shard = -1,
@@ -231,7 +232,7 @@ try {
 
   # Siso records absolute paths. All fresh Windows VMs use the same short root.
   $buildRoot = Join-Path $BaseDir ('bc-' + $ExpectedSha.Substring(0, 12).ToLowerInvariant())
-  if ($RunnerKind -eq 'hosted' -and !$ObjectParts -and (Test-Path -LiteralPath $buildRoot)) {
+  if ($RunnerKind -eq 'hosted' -and !$Prepared -and !$ObjectParts -and (Test-Path -LiteralPath $buildRoot)) {
     throw "Expected a fresh hosted build root: $buildRoot"
   }
 
@@ -336,6 +337,7 @@ try {
     }
   }
 
+  if ($Prepared -and !$canSkipInit) { throw 'Prepared Chromium workspace missing or changed' }
   if ($canSkipInit) {
     Write-Log "Already synced pinned $ExpectedRef ($($packageJson.version), $ExpectedSha); skipping init and reusing caches."
   }
