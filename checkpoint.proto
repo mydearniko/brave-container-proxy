@@ -1,0 +1,32 @@
+// Wire subset of hashfs/proto/state.proto and build/ninjabuild/proto/deps_log_record.proto
+// from Chromium's Siso 253ebfc3d644e5234cd410d225fc164a93f9d733. Protobuf preserves
+// unknown fields including command metadata and edge hashes on copy.
+syntax = "proto3";
+package checkpoint;
+
+message FileID { int64 mod_time = 1; }
+message Digest { string hash = 1; }
+message Entry {
+  FileID id = 1;
+  string name = 2;
+  Digest digest = 3;
+  bytes cmd_hash = 6;
+}
+message State {
+  repeated Entry entries = 1;
+  bytes last_checked = 2;
+  bytes build_targets = 3;
+  int32 digest_function = 6;
+}
+message PathRecord {
+  int64 id = 1;
+  string pathname = 2;
+}
+message Dependencies {
+  int64 out_id = 1;
+  repeated int64 input_ids = 5;
+}
+message Record {
+  repeated PathRecord paths = 1;
+  repeated Dependencies deps = 2;
+}

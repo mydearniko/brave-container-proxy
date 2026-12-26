@@ -3,6 +3,7 @@ param(
   [ValidateSet('hosted', 'self-hosted')]
   [string]$RunnerKind = 'self-hosted',
   [string]$Snapshot = '',
+  [string]$ObjectParts = '',
   [ValidateRange(-1, 17)]
   [int]$Shard = -1,
 
@@ -296,7 +297,9 @@ try {
     $archivePath = Join-Path $Snapshot 'Static.7z'
     $manifestPath = Join-Path $Snapshot 'inputs.jsonl'
     New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
-    if (Test-Path $archivePath) {
+    if ($ObjectParts) {
+      Invoke-Native python @((Join-Path $PSScriptRoot 'merge.py'), $ObjectParts, "$srcDir\out")
+    } elseif (Test-Path $archivePath) {
       if (!(Test-Path $manifestPath)) { throw 'Missing source manifest' }
       Invoke-Native 7z @('x', '-y', "-o$srcDir\out", $archivePath)
       Remove-Item -LiteralPath $archivePath

@@ -13,6 +13,10 @@ on:
         description: Optional ID of a previous build on main with a Windows checkpoint
         required: false
         type: string
+      object_runs:
+        description: Comma-separated parallel workflow run IDs to link
+        required: false
+        type: string
       part:
         description: Build segment number
         type: number
@@ -23,7 +27,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: windows-x64-${{ inputs.shard || 'full' }}
+  group: windows-x64-${{ inputs.shard || (inputs.object_runs && 'link') || 'full' }}
   cancel-in-progress: false
 
 jobs:
@@ -144,6 +148,42 @@ jobs:
           run-id: ${{ inputs.resume_run }}
           github-token: ${{ github.token }}
 
+      - name: Fetch trusted Windows object archives
+        if: inputs.object_runs != ''
+        shell: pwsh
+        env:
+          RUNS: ${{ inputs.object_runs }}
+          RESUME: ${{ inputs.resume_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:RESUME -or $env:RUNS -notmatch '^\d+(,\d+)*$') { throw 'Expected only compiler run IDs' }
+          $parts = 'D:\bc-parts'
+          New-Item -ItemType Directory -Path $parts,$env:SNAPSHOT | Out-Null
+          $sha = ''
+          foreach ($id in $env:RUNS.Split(',')) {
+            $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id" | ConvertFrom-Json
+            if ($run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main' -or
+                $run.path -ne '.github/workflows/parallel.yml' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
+                ($sha -and $sha -ne $run.head_sha)) { throw 'Not matching main-branch compiler runs' }
+            $sha = $run.head_sha
+            $archives = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" | ConvertFrom-Json
+            foreach ($artifact in $archives.artifacts) {
+              if (!$artifact.expired -and $artifact.name -match '^objects-([0-9]+)$') {
+                $file = Join-Path $parts "part-$($Matches[1]).7z"
+                if (Test-Path $file) { throw "Duplicate compiler shard: $file" }
+                gh run download $id --name $artifact.name --dir $parts
+                if ($LASTEXITCODE -or !(Test-Path $file)) { throw "Download failed: $file" }
+              }
+            }
+          }
+          Move-Item "$parts\inputs.jsonl" $env:SNAPSHOT
+          Remove-Item Env:\GH_TOKEN
+          python -m pip install 'grpcio-tools==1.76.0' 'protobuf==6.33.5' 'zstandard==0.25.0' 'setuptools<81'
+          if ($LASTEXITCODE) { throw 'Installing checkpoint tools failed' }
+          python -m grpc_tools.protoc -I. --python_out=. checkpoint.proto
+          if ($LASTEXITCODE) { throw 'Compiling checkpoint schema failed' }
+          "OBJECT_PARTS=$parts" >> $env:GITHUB_ENV
+
       - name: Compile Brave and package portable zip
         id: compile
         shell: powershell
@@ -151,7 +191,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $index = if ($env:SHARD) { [int]$env:SHARD } else { -1 }
-          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -Shard $index
+          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -Shard $index -ObjectParts $env:OBJECT_PARTS
 
       - name: Save distributed compiler outputs
         id: objects
