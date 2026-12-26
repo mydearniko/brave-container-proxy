@@ -153,8 +153,8 @@ def expect_blocked(page, canary, *, corrupt: bool = False) -> None:
                 'ERR_SOCKS_CONNECTION_FAILED', 'ERR_PROXY_CONNECTION_FAILED', 'ERR_CONNECTION_CLOSED')
             if not any(err in str(exc) for err in errors):
                 raise
-        else:
-            raise AssertionError('Blocked navigation unexpectedly succeeded')
+    if not page.url.startswith('chrome-error://'):
+        raise AssertionError(f'Blocked navigation unexpectedly succeeded: {page.url}')
     if canary.hits != before:
         raise AssertionError("Proxy failure reached the direct origin")
 
