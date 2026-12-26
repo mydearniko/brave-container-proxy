@@ -48,10 +48,28 @@ def restore_precision(path, entry):
         os.utime(path, ns=(info.st_atime_ns, stamp))
 
 
-def import_deps(folder, out, paths, wanted, conflicting):
+def input_stamp(name, expected, entries, files):
+    # A worker may have compiled the same header minutes before the baseline
+    # generated it. Only use the baseline time when the contents match.
+    if not expected:
+        return -1
+    entry = entries.get(name)
+    if entry is not None and entry.digest.hash:
+        return entry.id.mod_time if entry.digest.hash == expected else -1
+    # Most translation units are only present in their own worker's log.
+    if name not in files:
+        if not os.path.isfile(name):
+            return -1
+        with open(name, 'rb') as f:
+            files[name] = (hashlib.file_digest(f, 'sha256').hexdigest(), os.fstat(f.fileno()).st_mtime_ns)
+    digest, stamp = files[name]
+    return stamp if digest == expected else -1
+
+
+def import_deps(folder, out, paths, wanted, hashes, entries, files):
     # Path IDs are local to each Siso process. Remap both ends of each imported edge.
     names = []
-    rejected = set()
+    stamps = []
     imported = set()
     local_ids = []
     with (out / '.siso_deps').open('ab') as log:
@@ -61,11 +79,21 @@ def import_deps(folder, out, paths, wanted, conflicting):
                     raise ValueError('Invalid path ID')
                 names.append(path.pathname)
                 local_ids.append(paths.get(path.pathname))
-                if key(out / path.pathname) in conflicting:
-                    rejected.add(path.id)
+                stamps.append(None)
             for dep in rec.deps:
                 target = names[dep.out_id]
-                if target not in wanted or not rejected.isdisjoint(dep.input_ids):
+                if target not in wanted:
+                    continue
+                latest = 0
+                for i in dep.input_ids:
+                    if stamps[i] is None:
+                        name = key(out / names[i])
+                        stamps[i] = input_stamp(name, hashes.get(name), entries, files)
+                    if stamps[i] < 0:
+                        latest = -1
+                        break
+                    latest = max(latest, stamps[i])
+                if latest < 0:
                     continue
                 entry = Record()
 
@@ -79,6 +107,15 @@ def import_deps(folder, out, paths, wanted, conflicting):
                 new = entry.deps.add()
                 new.CopyFrom(dep)
                 new.out_id = remap(dep.out_id)
+                obj = wanted[target]
+                if latest > obj.id.mod_time and obj.digest.hash:
+                    path = folder / target
+                    with path.open('rb') as f:
+                        if hashlib.file_digest(f, 'sha256').hexdigest() != obj.digest.hash:
+                            raise ValueError(f'Object content changed: {path}')
+                    os.utime(path, ns=(path.stat().st_atime_ns, latest))
+                    obj.id.mod_time = new.out_mtime = latest
+                    obj.updated_time = max(obj.updated_time, latest)
                 new.input_ids[:] = [remap(i) for i in dep.input_ids]
                 data = entry.SerializeToString()
                 log.write(struct.pack('<I', len(data)))
@@ -100,6 +137,7 @@ def merge(parts, output):
         raise ValueError('Missing baseline')
     state = read_state(out)
     entries = {key(e.name): e for e in state.entries}
+    files = {}
     paths = {p.pathname: p.id for r in records(out) for p in r.paths}
     targets = set(baseline['objects'])
     for p in targets:
@@ -126,14 +164,14 @@ def merge(parts, output):
             wanted = {p for p in built if not (out / p).exists()}
             by_path = {key(out / p): p for p in wanted}
             candidates = {}
-            conflicts = set()
+            hashes = {}
             for e in other.entries:
                 name = key(e.name)
                 if name in by_path and e.cmd_hash:
                     candidates[by_path[name]] = e
-                elif name in entries and e.digest.hash and entries[name].digest.hash and e.digest.hash != entries[name].digest.hash:
-                    conflicts.add(name)
-            imported = import_deps(folder, out, paths, candidates, conflicts)
+                if e.digest.hash:
+                    hashes[name] = e.digest.hash
+            imported = import_deps(folder, out, paths, candidates, hashes, entries, files)
             for p in imported:
                 path = out / p
                 path.parent.mkdir(parents=True, exist_ok=True)

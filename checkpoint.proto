@@ -11,6 +11,7 @@ message Entry {
   string name = 2;
   Digest digest = 3;
   bytes cmd_hash = 6;
+  int64 updated_time = 8;
 }
 message State {
   repeated Entry entries = 1;
@@ -24,6 +25,7 @@ message PathRecord {
 }
 message Dependencies {
   int64 out_id = 1;
+  int64 out_mtime = 2;
   repeated int64 input_ids = 5;
 }
 message Record {

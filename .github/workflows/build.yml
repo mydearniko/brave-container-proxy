@@ -27,6 +27,7 @@ on:
 permissions:
   contents: read
   actions: read
+  checks: read
 
 concurrency:
   group: windows-x64-${{ inputs.shard || (inputs.object_runs && 'link') || 'full' }}
@@ -182,6 +183,12 @@ jobs:
           }
           'PARTIAL_OBJECTS=D:\partial' >> $env:GITHUB_ENV
 
+      - name: Prepare the link workspace while the compiler workers finish
+        if: inputs.object_runs != '' && inputs.resume_run == ''
+        shell: powershell
+        run: |
+          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -SyncOnly
+
       - name: Fetch trusted Windows object archives
         if: inputs.object_runs != ''
         shell: pwsh
@@ -197,11 +204,21 @@ jobs:
           foreach ($id in $env:RUNS.Split(',')) {
             $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id" | ConvertFrom-Json
             if ($run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main' -or
-                $run.path -ne '.github/workflows/parallel.yml' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
-                ($sha -and $sha -ne $run.head_sha -and $run.head_sha -ne $env:GITHUB_SHA)) {
+                $run.path -ne '.github/workflows/parallel.yml' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
               throw 'Not matching main-branch compiler runs'
             }
             if (!$sha) { $sha = $run.head_sha }
+            if ($sha -ne $run.head_sha) {
+              $patch = "repos/$env:GITHUB_REPOSITORY/contents/brave.patch?ref="
+              $repairPatch = gh api "$patch$($run.head_sha)" --jq '.sha'
+              $currentPatch = gh api "$patch$env:GITHUB_SHA" --jq '.sha'
+              if (!$repairPatch -or $repairPatch -ne $currentPatch) { throw 'Repair objects use a different patch' }
+            }
+            if ($run.status -ne 'completed') {
+              # Interrupted workers may have usable partial archives; check artifacts even after failure.
+              gh run watch $id --interval 45 | Out-Null
+              if ($LASTEXITCODE) { throw "Could not watch compiler run $id" }
+            }
             $archives = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" | ConvertFrom-Json
             foreach ($artifact in $archives.artifacts) {
               if (!$artifact.expired -and $artifact.name -match '^objects-([0-9]+)$') {
@@ -213,6 +230,7 @@ jobs:
               }
             }
           }
+          if (!(Test-Path "$parts\part-0.7z")) { throw 'Missing baseline from shard 0' }
           Move-Item "$parts\inputs.jsonl" $env:SNAPSHOT
           Remove-Item Env:\GH_TOKEN
           python -m pip install 'grpcio-tools==1.76.0' 'protobuf==6.33.5' 'zstandard==0.25.0' 'setuptools<81'

@@ -5,6 +5,7 @@ param(
   [string]$Snapshot = '',
   [string]$ObjectParts = '',
   [switch]$GraphOnly,
+  [switch]$SyncOnly,
   [ValidateRange(-1, 25)]
   [int]$Shard = -1,
 
@@ -153,7 +154,7 @@ try {
 
   # Siso records absolute paths. All fresh Windows VMs use the same short root.
   $buildRoot = Join-Path $BaseDir ('bc-' + $ExpectedSha.Substring(0, 12).ToLowerInvariant())
-  if ($RunnerKind -eq 'hosted' -and (Test-Path -LiteralPath $buildRoot)) {
+  if ($RunnerKind -eq 'hosted' -and !$ObjectParts -and (Test-Path -LiteralPath $buildRoot)) {
     throw "Expected a fresh hosted build root: $buildRoot"
   }
 
@@ -293,19 +294,21 @@ try {
     Copy-Item -LiteralPath $patchFull -Destination $appliedPatchFile -Force
     Write-Log 'Applied current brave.patch in src/brave and recorded exact copy.'
   }
+  if ($SyncOnly) { return }
 
   if ($Snapshot -and $Shard -le 0 -and !$GraphOnly) {
     $archivePath = Join-Path $Snapshot 'Static.7z'
     $manifestPath = Join-Path $Snapshot 'inputs.jsonl'
     New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
-    if ($ObjectParts) {
-      Invoke-Native python @((Join-Path $PSScriptRoot 'merge.py'), $ObjectParts, "$srcDir\out")
-    } elseif (Test-Path $archivePath) {
+    if (!$ObjectParts -and (Test-Path $archivePath)) {
       if (!(Test-Path $manifestPath)) { throw 'Missing source manifest' }
       Invoke-Native 7z @('x', '-y', "-o$srcDir\out", $archivePath)
       Remove-Item -LiteralPath $archivePath
     }
     Invoke-Native python @((Join-Path $PSScriptRoot 'input_times.py'), $srcDir, $manifestPath)
+    if ($ObjectParts) {
+      Invoke-Native python @((Join-Path $PSScriptRoot 'merge.py'), $ObjectParts, "$srcDir\out")
+    }
     Get-PSDrive C,D | Format-Table Name,Free,Used
   }
 
