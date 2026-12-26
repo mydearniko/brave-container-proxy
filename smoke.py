@@ -143,15 +143,18 @@ def expect_blocked(page, canary, *, corrupt: bool = False) -> None:
     before = canary.hits
     page.bring_to_front()
     page.goto("about:blank")
-    try:
-        page.goto(canary.url, wait_until="load", timeout=15_000)
-    except PlaywrightError as exc:
-        errors = ("ERR_NO_SUPPORTED_PROXIES",) if corrupt else (
-            "ERR_SOCKS_CONNECTION_FAILED", "ERR_PROXY_CONNECTION_FAILED", "ERR_CONNECTION_CLOSED")
-        if not any(err in str(exc) for err in errors):
-            raise
-    else:
-        raise AssertionError("Blocked navigation unexpectedly succeeded")
+    # Chromium reports the failed request before committing its error document.
+    # Wait for that document, or its navigation can interrupt the recovery probe.
+    with page.expect_event('load', timeout=15_000):
+        try:
+            page.goto(canary.url, wait_until='load', timeout=15_000)
+        except PlaywrightError as exc:
+            errors = ('ERR_NO_SUPPORTED_PROXIES',) if corrupt else (
+                'ERR_SOCKS_CONNECTION_FAILED', 'ERR_PROXY_CONNECTION_FAILED', 'ERR_CONNECTION_CLOSED')
+            if not any(err in str(exc) for err in errors):
+                raise
+        else:
+            raise AssertionError('Blocked navigation unexpectedly succeeded')
     if canary.hits != before:
         raise AssertionError("Proxy failure reached the direct origin")
 
@@ -379,15 +382,7 @@ def run_smoke(brave_exe: str) -> None:
                     with dead_proxy() as dead_uri:
                         hits_before = canary.hits
                         fill_and_save(settings2, NAME_A, dead_uri)
-                        ra.bring_to_front(); ra.goto("about:blank")
-                        try:
-                            ra.goto(canary.url, wait_until="load", timeout=20_000)
-                        except PlaywrightError as exc:
-                            msg = str(exc)
-                            if "ERR_PROXY_CONNECTION_FAILED" not in msg and "SOCKS" not in msg.upper():
-                                raise AssertionError(f"Expected proxy failure, got: {msg}") from exc
-                        else:
-                            raise AssertionError("Dead proxy navigation unexpectedly succeeded")
+                        expect_blocked(ra, canary)
                         body_has(ra, "DIRECT", False); body_has(ra, mark_a, False)
                         if canary.hits != hits_before: raise AssertionError("Dead proxy A went direct")
                         rb.bring_to_front(); rb.reload(wait_until="load")

@@ -1,5 +1,5 @@
 name: Build Brave Containers
-run-name: Brave Windows - part ${{ inputs.part }}
+run-name: ${{ inputs.verify_run && format('Test Windows ZIP from run {0}', inputs.verify_run) || format('Brave Windows - part {0}', inputs.part) }}
 
 on:
   workflow_call:
@@ -15,6 +15,12 @@ on:
         description: Prepare Chromium now, then build the latest main revision after sync
         type: boolean
         default: false
+      verify_run:
+        description: Re-test the unverified portable ZIP from this main-branch build without recompiling
+        type: string
+      verify_sha256:
+        description: Required SHA256 of BraveContainers.zip when re-testing a build
+        type: string
       resume_run:
         description: Optional ID of a previous build on main with a Windows checkpoint
         required: false
@@ -38,12 +44,12 @@ permissions:
   checks: read
 
 concurrency:
-  group: windows-x64-${{ inputs.shard || (inputs.object_runs && 'link') || 'full' }}
+  group: windows-x64-${{ inputs.shard || (inputs.object_runs && 'link') || (inputs.verify_run && 'verify') || 'full' }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Portable Brave Windows build
+    name: ${{ inputs.verify_run && 'Verify existing Windows ZIP' || 'Portable Brave Windows build' }}
     runs-on: windows-latest
     timeout-minutes: 360
     env:
@@ -73,7 +79,7 @@ jobs:
           "LongPathsEnabled: $($lp.LongPathsEnabled)"
 
       - name: Enable Developer Mode and long paths on hosted runner
-        if: ${{ !inputs.package_only }}
+        if: ${{ !inputs.package_only && inputs.verify_run == '' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -85,7 +91,7 @@ jobs:
           if ($check -ne 1) { throw "Developer Mode registry value is $check" }
 
       - name: Install missing Windows SDK 10.0.28000.0 on hosted runner
-        if: ${{ !inputs.package_only }}
+        if: ${{ !inputs.package_only && inputs.verify_run == '' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -122,14 +128,14 @@ jobs:
           Write-Host "Verified SDK 10.0.28000.0 headers in $includeDir"
 
       - name: Set up Node.js
-        if: ${{ !inputs.package_only }}
+        if: ${{ !inputs.package_only && inputs.verify_run == '' }}
         uses: actions/setup-node@v4
         with:
           node-version: '26.13.1'
           check-latest: false
 
       - name: Set up pnpm
-        if: ${{ !inputs.package_only }}
+        if: ${{ !inputs.package_only && inputs.verify_run == '' }}
         uses: pnpm/action-setup@v4
         with:
           version: 11.28.11
@@ -140,14 +146,19 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Verify checkpoint source
-        if: inputs.resume_run != ''
+      - name: Verify source of the Windows build
+        if: inputs.resume_run != '' || inputs.verify_run != ''
         shell: pwsh
         env:
-          RUN_ID: ${{ inputs.resume_run }}
+          RUN_ID: ${{ inputs.verify_run || inputs.resume_run }}
+          VERIFY: ${{ inputs.verify_run != '' }}
+          VERIFY_ALLOWED: ${{ github.ref == 'refs/heads/main' && !inputs.prepare_latest && !inputs.package_only && inputs.resume_run == '' && inputs.object_runs == '' }}
           PACKAGE_ONLY: ${{ inputs.package_only }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if ($env:VERIFY -eq 'true' -and $env:VERIFY_ALLOWED -ne 'true') {
+            throw 'Re-test only on main without other build inputs'
+          }
           if ($env:RUN_ID -notmatch '^[0-9]+$') { throw 'Expected a numeric run ID' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID" | ConvertFrom-Json
           if ($run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main' -or
@@ -170,9 +181,31 @@ jobs:
           run-id: ${{ inputs.resume_run }}
           github-token: ${{ github.token }}
 
+      - name: Download the unmodified portable ZIP
+        if: inputs.verify_run != ''
+        uses: actions/download-artifact@v5
+        with:
+          name: UNVERIFIED-BraveContainers
+          path: dist
+          run-id: ${{ inputs.verify_run }}
+          github-token: ${{ github.token }}
+
+      - name: Check portable ZIP identity
+        if: inputs.verify_run != ''
+        id: verify
+        shell: pwsh
+        env:
+          RUN_ID: ${{ inputs.verify_run }}
+          EXPECTED: ${{ inputs.verify_sha256 }}
+        run: |
+          $hash = (Get-FileHash -LiteralPath 'dist\BraveContainers.zip' -Algorithm SHA256).Hash
+          if ($hash -ne $env:EXPECTED) { throw 'Unexpected portable ZIP hash' }
+          "Verified original ZIP from run ${env:RUN_ID}: $hash" >> $env:GITHUB_STEP_SUMMARY
+          "Verified original ZIP: $hash"
+
       - name: Restore previously compiled Brave objects
         id: warm
-        if: github.ref == 'refs/heads/main' && inputs.shard == '' && inputs.resume_run == '' && inputs.object_runs == '' && !inputs.package_only
+        if: github.ref == 'refs/heads/main' && inputs.shard == '' && inputs.resume_run == '' && inputs.verify_run == '' && inputs.object_runs == '' && !inputs.package_only
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.SNAPSHOT }}
@@ -280,6 +313,7 @@ jobs:
 
       - name: Compile Brave and package portable zip
         id: compile
+        if: inputs.verify_run == ''
         env:
           PACKAGE_ONLY: ${{ inputs.package_only }}
         shell: powershell
@@ -359,7 +393,9 @@ jobs:
           }
 
       - name: Upload BraveContainers.zip
-        if: ${{ !cancelled() && inputs.shard == '' && steps.compile.outcome == 'success' }}
+        if: >-
+          !cancelled() && inputs.shard == '' &&
+          (steps.compile.outcome == 'success' || (steps.verify.outcome == 'success' && steps.smoke.outcome == 'success'))
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.smoke.outcome == 'success' && 'BraveContainers' || 'UNVERIFIED-BraveContainers' }}
