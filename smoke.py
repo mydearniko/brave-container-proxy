@@ -139,24 +139,32 @@ def find_restored(context, url_a: str, url_b: str):
         context.pages[0].wait_for_timeout(100)
     raise AssertionError(f"Restored tabs missing; open: {[p.url for p in context.pages]}")
 
-def expect_blocked(page, canary, *, corrupt: bool = False) -> None:
+def expect_blocked(page, canary) -> None:
     before = canary.hits
     page.bring_to_front()
     page.goto("about:blank")
     # Chromium reports the failed request before committing its error document.
     # Wait for that document, or its navigation can interrupt the recovery probe.
+    failure = None
     with page.expect_event('load', timeout=15_000):
         try:
-            page.goto(canary.url, wait_until='load', timeout=15_000)
+            response = page.goto(canary.url, wait_until='load', timeout=15_000)
         except PlaywrightError as exc:
             errors = (
                 'ERR_NO_SUPPORTED_PROXIES', 'ERR_SOCKS_CONNECTION_FAILED',
                 'ERR_PROXY_CONNECTION_FAILED', 'ERR_NAME_NOT_RESOLVED',
                 'ERR_CONNECTION_CLOSED')
-            if not any(err in str(exc) for err in errors):
+            failure = next((err for err in errors if err in str(exc)), None)
+            if not failure:
                 raise
+    if not failure:
+        marker = page.locator('body').inner_text().strip()
+        if marker not in ('DIRECT', 'AUTH_ALPHA', 'AUTH_BETA', 'UNEXPECTED_ANONYMOUS'):
+            marker = 'unknown'
+        raise AssertionError(f'Expected a network failure, got HTTP {response.status if response else None}, '
+                             f'route={marker}, direct hits={canary.hits - before}')
     if not page.url.startswith('chrome-error://'):
-        raise AssertionError(f'Blocked navigation unexpectedly succeeded: {page.url}')
+        raise AssertionError(f'Unexpected error document after {failure}: {page.url}')
     if canary.hits != before:
         raise AssertionError("Proxy failure reached the direct origin")
 
@@ -258,17 +266,28 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
 
         # Simulate a copied DPAPI blob in this disposable test profile.
         prefs = json.loads(prefs_path.read_text(encoding='utf-8'))
-        prefs['brave']['containers']['proxies'][ids[name_a]]['dpapi'] = entries[1]['dpapi']
+        entry = prefs['brave']['containers']['proxies'][ids[name_a]]
+        if entry != entries[0] or entry['dpapi'] == entries[1]['dpapi']:
+            raise AssertionError('The two saved test accounts were not distinct before the copy')
+        entry['dpapi'] = entries[1]['dpapi']
         prefs_path.write_text(json.dumps(prefs), encoding='utf-8')
+        attempts = server.attempts
         ctx = launch(pw, brave_exe, udd)
         try:
             a = cli_open(ctx, brave_exe, udd, name_a, canary.url)
-            expect_blocked(a, canary, corrupt=True)
+            expect_blocked(a, canary)
+            if server.attempts != attempts:
+                raise AssertionError('Copied credentials reached the SOCKS server')
             if canary.hits != baseline + 1:
                 raise AssertionError('Unreadable credentials fell back to DIRECT')
-            print('PASS: copied credential blob blocked', flush=True)
         finally:
             ctx.close()
+            saved = json.loads(prefs_path.read_text(encoding='utf-8'))
+            actual = saved['brave']['containers']['proxies'].get(ids[name_a])
+            if actual != entry:
+                raise AssertionError('Browser did not retain the copied test entry; '
+                                     f'original restored={actual == entries[0]}, missing={actual is None}')
+        print('PASS: copied credential blob blocked', flush=True)
 
 def run_smoke(brave_exe: str) -> None:
     expect.set_options(timeout=20_000)
