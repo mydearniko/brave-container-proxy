@@ -52,7 +52,7 @@ def generate(out, index):
     (out / 'bc-plan.json').write_text(json.dumps({'index': index, 'graph': fingerprint,
                                                   'objects': selected}), encoding='utf-8')
     with (out / 'bc-shard.ninja').open('w', encoding='utf-8', newline='\n') as f:
-        f.write('include build.ninja\nbuild bc_shard: phony')
+        f.write('subninja build.ninja\nbuild bc_shard: phony')
         for path in selected:
             f.write(' $\n  ' + path.replace('$', '$$').replace(' ', '$ ').replace(':', '$:'))
         f.write('\n')
