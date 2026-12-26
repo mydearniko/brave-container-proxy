@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
-from smoke_servers import auth_proxy, dead_proxy, origin, proxy
+from smoke_servers import TLS_HOST, auth_proxy, dead_proxy, origin, proxy
 
 NAME_A, NAME_B = "SmokeProxyAlpha", "SmokeProxyBeta"
 
@@ -30,11 +30,14 @@ def window_id(context, page) -> int:
     finally:
         session.detach()
 
-def launch(pw, brave_exe: str, udd: str, restore: bool = False, *, netlog: Path | None = None):
+def launch(pw, brave_exe: str, udd: str, restore: bool = False, *,
+           netlog: Path | None = None, spki: str | None = None):
     args = ["--no-first-run", "--no-default-browser-check", *sandbox_flags()]
     args += ["--restore-last-session"] if restore else []
     if netlog:
         args.append(f'--log-net-log={netlog}')
+    if spki:
+        args.append(f'--ignore-certificate-errors-spki-list={spki}')
     return pw.chromium.launch_persistent_context(
         user_data_dir=udd, executable_path=brave_exe, headless=False,
         no_viewport=True, args=args, timeout=60_000)
@@ -168,7 +171,7 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
         wrong = uri(user_a, 'incorrect')
         name_a, name_b = 'AuthAlpha', 'AuthBeta'
         netlog = Path(udd) / 'smoke-net-log.json'
-        ctx = launch(pw, brave_exe, udd, netlog=netlog)
+        ctx = launch(pw, brave_exe, udd, netlog=netlog, spki=server.spki)
         baseline = canary.hits
         try:
             settings = ctx.pages[0]
@@ -180,6 +183,10 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             check_tab(ctx, a, window_id(ctx, settings), 'AUTH_ALPHA')
             check_tab(ctx, b, window_id(ctx, settings), 'AUTH_BETA')
             print('PASS: two RFC 1929 accounts on one endpoint, escaping, UTF-8, 255 bytes', flush=True)
+            a.goto(f'https://{TLS_HOST}/probe'); body_has(a, 'AUTH_ALPHA')
+            b.goto(f'https://{TLS_HOST}/probe'); body_has(b, 'AUTH_BETA')
+            print('PASS: HTTPS with SOCKS-side hostname resolution for both accounts', flush=True)
+            a.goto(canary.url); b.goto(canary.url)
             open_edit(settings, name_a)
             dialog, _, field, save = dlg_parts(settings)
             expect(field).to_have_value(displayed(good_a))

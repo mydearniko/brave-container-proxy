@@ -1,16 +1,37 @@
 """Loopback-only SOCKS5 marker proxy, HTTP canary origin, and dead proxy fixtures."""
 
+import base64
 import contextlib
+import hashlib
 import html
 import http.server
 import socket
 import socketserver
+import ssl
 import struct
+import subprocess
+import tempfile
 import threading
 from collections.abc import Iterator
+from pathlib import Path
 
 _TIMEOUT_S = 10.0
 _ALLOWED_HOSTS = ("127.0.0.1", "localhost")
+TLS_HOST = 'socks-container.test'
+
+def _test_tls() -> tuple[ssl.SSLContext, str]:
+    # No trust-store changes. Only the ephemeral key is pinned in the
+    # disposable browser process. The .test name has no public DNS record.
+    with tempfile.TemporaryDirectory() as work:
+        key, cert = Path(work) / 'key.pem', Path(work) / 'cert.pem'
+        subprocess.run(['openssl', 'req', '-new', '-newkey', 'rsa:2048', '-nodes',
+                        '-x509', '-days', '1', '-subj', f'/CN={TLS_HOST}',
+                        '-addext', f'subjectAltName=DNS:{TLS_HOST}',
+                        '-keyout', key, '-out', cert], check=True, stderr=subprocess.PIPE)
+        der = subprocess.check_output(['openssl', 'pkey', '-in', key, '-pubout', '-outform', 'DER'])
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        return context, base64.b64encode(hashlib.sha256(der).digest()).decode('ascii')
 
 def _recv_exact(conn: socket.socket, size: int) -> bytes:
     buf = bytearray()
@@ -28,6 +49,8 @@ def _http_response(status: str, body: bytes) -> bytes:
     return head.encode("ascii") + body
 
 class _Socks5Server(socketserver.ThreadingTCPServer):
+    tls: ssl.SSLContext | None = None
+    spki: str
     daemon_threads = True
     block_on_close = False
     allow_reuse_address = True
@@ -107,10 +130,13 @@ class _Socks5Handler(socketserver.BaseRequestHandler):
             if ver != 5 or cmd != 1:
                 conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
                 return
-            if host.lower() not in _ALLOWED_HOSTS or port != server.target_port:
+            https = host == TLS_HOST and port == 443 and server.tls is not None
+            if not https and (host.lower() not in _ALLOWED_HOSTS or port != server.target_port):
                 conn.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
                 return
             conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            if https:
+                conn = server.tls.wrap_socket(conn, server_side=True)
             header = bytearray()
             while b"\r\n\r\n" not in header:
                 chunk = conn.recv(4096)
@@ -127,6 +153,9 @@ class _Socks5Handler(socketserver.BaseRequestHandler):
             conn.sendall(_http_response("200 OK", body))
         except (OSError, EOFError):
             pass
+        finally:
+            if isinstance(conn, ssl.SSLSocket):
+                conn.close()
 
 class _Canary:
     def __init__(self, port: int) -> None:
@@ -189,6 +218,7 @@ def proxy(marker: str, target_port: int) -> Iterator[str]:
 def auth_proxy(target_port: int, accounts: dict[tuple[bytes, bytes], str]) -> Iterator[_Socks5Server]:
     server = _Socks5Server("UNEXPECTED_ANONYMOUS", target_port)
     server.accounts = accounts
+    server.tls, server.spki = _test_tls()
     with _serve(server):
         yield server
 
