@@ -18,5 +18,5 @@ if not exist "%USER_DATA_DIR%" (
     exit /b 1
   )
 )
-start "" "%BRAVE_EXE%" --user-data-dir="%USER_DATA_DIR%" --no-first-run --no-default-browser-check %*
+start "" "%BRAVE_EXE%" --user-data-dir="%USER_DATA_DIR%" --no-first-run --no-default-browser-check --restore-last-session --disable-features=BraveCleanupSessionCookiesOnSessionRestore %*
 endlocal

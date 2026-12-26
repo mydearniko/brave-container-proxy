@@ -12,9 +12,10 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
-from smoke_servers import dead_proxy, origin, proxy
+from smoke_servers import auth_proxy, dead_proxy, origin, proxy
 
 NAME_A, NAME_B = "SmokeProxyAlpha", "SmokeProxyBeta"
 
@@ -29,9 +30,11 @@ def window_id(context, page) -> int:
     finally:
         session.detach()
 
-def launch(pw, brave_exe: str, udd: str, restore: bool = False):
+def launch(pw, brave_exe: str, udd: str, restore: bool = False, *, netlog: Path | None = None):
     args = ["--no-first-run", "--no-default-browser-check", *sandbox_flags()]
     args += ["--restore-last-session"] if restore else []
+    if netlog:
+        args.append(f'--log-net-log={netlog}')
     return pw.chromium.launch_persistent_context(
         user_data_dir=udd, executable_path=brave_exe, headless=False,
         no_viewport=True, args=args, timeout=60_000)
@@ -90,17 +93,22 @@ def open_edit(settings, name: str) -> None:
     row(settings, name).locator('cr-icon-button[iron-icon="edit-pencil"]').click()
     expect(dlg_parts(settings)[2]).to_be_visible()
 
+def displayed(uri: str) -> str:
+    return "socks5://***@" + uri.split("@", 1)[1] if "@" in uri else uri
+
 def fill_and_save(settings, name: str, new_uri: str) -> None:
     d, _, p, s = dlg_parts(settings)
     p.fill(new_uri); expect(p).to_have_value(new_uri)
+    if "@" in new_uri:
+        expect(p).to_have_attribute("type", "password")
     expect(d.locator(".field-error")).to_have_count(0)
     expect(s).not_to_have_attribute("disabled", "")
     s.click(); expect(d).to_have_count(0)
-    expect(row_proxy(settings, name)).to_have_attribute("title", new_uri)
+    expect(row_proxy(settings, name)).to_have_attribute("title", displayed(new_uri))
 
 def edit_proxy(settings, name: str, old_uri: str, new_uri: str) -> None:
     open_edit(settings, name)
-    expect(dlg_parts(settings)[2]).to_have_value(old_uri)
+    expect(dlg_parts(settings)[2]).to_have_value(displayed(old_uri))
     fill_and_save(settings, name, new_uri)
 
 def add_container(settings, name: str, uri: str) -> None:
@@ -127,6 +135,128 @@ def find_restored(context, url_a: str, url_b: str):
             return pages[url_a], pages[url_b]
         context.pages[0].wait_for_timeout(100)
     raise AssertionError(f"Restored tabs missing; open: {[p.url for p in context.pages]}")
+
+def expect_blocked(page, canary, *, corrupt: bool = False) -> None:
+    before = canary.hits
+    page.bring_to_front()
+    page.goto("about:blank")
+    try:
+        page.goto(canary.url, wait_until="load", timeout=15_000)
+    except PlaywrightError as exc:
+        errors = ("ERR_NO_SUPPORTED_PROXIES",) if corrupt else (
+            "ERR_SOCKS_CONNECTION_FAILED", "ERR_PROXY_CONNECTION_FAILED", "ERR_CONNECTION_CLOSED")
+        if not any(err in str(exc) for err in errors):
+            raise
+    else:
+        raise AssertionError("Blocked navigation unexpectedly succeeded")
+    if canary.hits != before:
+        raise AssertionError("Proxy failure reached the direct origin")
+
+def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
+    # One physical endpoint, two accounts. Include URI delimiters, UTF-8,
+    # a literal plus and the RFC 1929 limit of 255 bytes per field.
+    user_a, pass_a = "alpha-identity", "alpha-secret@/;:+=%#тест"
+    user_b, pass_b = "B" * 255, "ю" * 127 + "!"
+    accounts = {(user_a.encode(), pass_a.encode()): "AUTH_ALPHA",
+                (user_b.encode(), pass_b.encode()): "AUTH_BETA"}
+    with auth_proxy(canary.port, accounts) as server:
+        def uri(user, password):
+            auth = quote(user, safe='') + ':' + quote(password, safe='+:;=')
+            return server.uri.replace('://', f'://{auth}@')
+
+        good_a, good_b = uri(user_a, pass_a), uri(user_b, pass_b)
+        wrong = uri(user_a, 'incorrect')
+        name_a, name_b = 'AuthAlpha', 'AuthBeta'
+        netlog = Path(udd) / 'smoke-net-log.json'
+        ctx = launch(pw, brave_exe, udd, netlog=netlog)
+        baseline = canary.hits
+        try:
+            settings = ctx.pages[0]
+            open_settings(settings)
+            add_container(settings, name_a, good_a)
+            add_container(settings, name_b, good_b)
+            a = cli_open(ctx, brave_exe, udd, name_a, canary.url)
+            b = cli_open(ctx, brave_exe, udd, name_b, canary.url)
+            check_tab(ctx, a, window_id(ctx, settings), 'AUTH_ALPHA')
+            check_tab(ctx, b, window_id(ctx, settings), 'AUTH_BETA')
+            print('PASS: two RFC 1929 accounts on one endpoint, escaping, UTF-8, 255 bytes', flush=True)
+            open_edit(settings, name_a)
+            dialog, _, field, save = dlg_parts(settings)
+            expect(field).to_have_value(displayed(good_a))
+            capture_settings(settings, 'saved-socks-auth')
+            save.click(); expect(dialog).to_have_count(0)
+            a.reload(); body_has(a, 'AUTH_ALPHA')
+
+            edit_proxy(settings, name_a, good_a, wrong)
+            rejects = server.rejections
+            expect_blocked(a, canary)
+            if server.rejections <= rejects:
+                raise AssertionError('The proxy never rejected the wrong password')
+            b.reload(); body_has(b, 'AUTH_BETA')
+            edit_proxy(settings, name_a, wrong, good_a)
+            a.goto(canary.url); body_has(a, 'AUTH_ALPHA')
+            print('PASS: password-only rotation, rejection without DIRECT, recovery, sibling unaffected', flush=True)
+            for mode in ('downgrade', 'bad_version', 'truncated'):
+                server.mode = mode
+                attempts = server.attempts
+                expect_blocked(a, canary)
+                if server.attempts <= attempts:
+                    raise AssertionError(f'No SOCKS exchange for {mode}')
+                server.mode = 'normal'
+                a.goto(canary.url); body_has(a, 'AUTH_ALPHA')
+            if server.protocol_errors or canary.hits != baseline:
+                raise AssertionError('Invalid SOCKS negotiation or direct access')
+            print('PASS: no anonymous downgrade, bad version, truncated response', flush=True)
+            a.goto(canary.url + '#authA'); b.goto(canary.url + '#authB')
+            for pg in list(ctx.pages):
+                if pg not in (a, b): pg.close()
+        finally:
+            ctx.close()
+
+        prefs_path = Path(udd) / 'Default' / 'Preferences'
+        prefs = json.loads(prefs_path.read_text(encoding='utf-8'))
+        containers = prefs['brave']['containers']
+        ids = {c['name']: c['id'] for c in containers['list']}
+        entries = [containers['proxies'][ids[n]] for n in (name_a, name_b)]
+        if (any(e['endpoint'] != server.uri or not e['dpapi'] for e in entries)
+                or entries[0]['dpapi'] == entries[1]['dpapi']
+                or any(s in json.dumps(prefs, ensure_ascii=False) for s in
+                       (user_a, 'alpha-secret', user_b, pass_b, 'incorrect'))):
+            raise AssertionError('Missing protection or exposed proxy credentials in Preferences')
+        ctx = launch(pw, brave_exe, udd, restore=True)
+        try:
+            a, b = find_restored(ctx, canary.url + '#authA', canary.url + '#authB')
+            a.bring_to_front(); body_has(a, 'AUTH_ALPHA')
+            b.bring_to_front(); body_has(b, 'AUTH_BETA')
+            settings = ctx.new_page(); open_settings(settings)
+            expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
+            edit_proxy(settings, name_b, good_b, '')
+            b.reload(); body_has(b, 'DIRECT')
+            a.reload(); body_has(a, 'AUTH_ALPHA')
+            if canary.hits != baseline + 1:
+                raise AssertionError('Unexpected direct access after restart or removal')
+            print('PASS: encrypted persistence, restored routes, explicit removal only', flush=True)
+        finally:
+            ctx.close()
+
+        network_events = netlog.read_text(encoding='utf-8')
+        if not network_events or user_a in network_events or 'alpha-secret' in network_events:
+            raise AssertionError('Network log missing or contains credentials')
+        print('PASS: no test credentials in the default network log', flush=True)
+
+        # Simulate a copied DPAPI blob in this disposable test profile.
+        prefs = json.loads(prefs_path.read_text(encoding='utf-8'))
+        prefs['brave']['containers']['proxies'][ids[name_a]]['dpapi'] = entries[1]['dpapi']
+        prefs_path.write_text(json.dumps(prefs), encoding='utf-8')
+        ctx = launch(pw, brave_exe, udd)
+        try:
+            a = cli_open(ctx, brave_exe, udd, name_a, 'about:blank')
+            expect_blocked(a, canary, corrupt=True)
+            if canary.hits != baseline + 1:
+                raise AssertionError('Unreadable credentials fell back to DIRECT')
+            print('PASS: copied credential blob blocked', flush=True)
+        finally:
+            ctx.close()
 
 def run_smoke(brave_exe: str) -> None:
     expect.set_options(timeout=20_000)
@@ -174,7 +304,11 @@ def run_smoke(brave_exe: str) -> None:
 
                     for bad in ("socks5://127.0.0.1:0", "http://127.0.0.1:65536",
                                 "socks5://127.0.0.1", "socks4://127.0.0.1:1080",
-                                "socks5://user:pass@127.0.0.1:1080", "socks5://127.0.0.1:1080/path",
+                                "http://user:pass@127.0.0.1:1080", "socks5://127.0.0.1:1080/path",
+                                "socks5://user@a:1", "socks5://:pass@a:1", "socks5://user:@a:1",
+                                "socks5://***@a:1", "socks5://user:bad%1@a:1", "socks5://user:%00@a:1",
+                                "socks5://user:p@@a:1", "socks5://user:p@a:1,direct://",
+                                "socks5://" + "u" * 256 + ":p@a:1", "socks5://u:" + "ю" * 128 + "@a:1",
                                 "socks5://127.0.0.1:1080?x=1", "socks5://direct:1080"):
                         open_edit(settings, NAME_A)
                         d, _, p, s = dlg_parts(settings)
@@ -256,6 +390,7 @@ def run_smoke(brave_exe: str) -> None:
                 finally:
                     if ctx is not None:
                         ctx.close()
+                check_auth(pw, brave_exe, udd, canary)
     finally:
         shutil.rmtree(udd, ignore_errors=True)
 

@@ -35,10 +35,50 @@ class _Socks5Server(socketserver.ThreadingTCPServer):
 
     def __init__(self, marker: str, target_port: int) -> None:
         self.marker, self.target_port = marker, target_port
+        self.accounts: dict[tuple[bytes, bytes], str] = {}
+        self.attempts = 0
+        self.rejections = 0
+        self.protocol_errors = 0
+        self.mode = "normal"
         super().__init__(("127.0.0.1", 0), _Socks5Handler)
 
     def handle_error(self, *args: object) -> None:
         pass
+
+    @property
+    def uri(self) -> str:
+        return f"socks5://127.0.0.1:{self.server_address[1]}"
+
+    def authenticate(self, conn: socket.socket, methods: bytes) -> str | None:
+        if not self.accounts:
+            conn.sendall(b"\x05\x00" if 0 in methods else b"\x05\xff")
+            return self.marker if 0 in methods else None
+        self.attempts += 1
+        # A configured account must never advertise anonymous SOCKS.
+        if methods != b"\x02":
+            self.protocol_errors += 1
+            conn.sendall(b"\x05\xff")
+            return None
+        if self.mode == "downgrade":
+            conn.sendall(b"\x05\x00")
+            return self.marker
+        conn.sendall(b"\x05\x02")
+        version, user_len = _recv_exact(conn, 2)
+        user = _recv_exact(conn, user_len)
+        password = _recv_exact(conn, _recv_exact(conn, 1)[0])
+        if version != 1 or not user or not password:
+            self.protocol_errors += 1
+            return None
+        if self.mode == "truncated":
+            conn.sendall(b"\x01")
+            return None
+        marker = self.accounts.get((user, password))
+        if not marker:
+            self.rejections += 1
+            conn.sendall(b"\x01\x01")
+            return None
+        conn.sendall(b"\x02\x00" if self.mode == "bad_version" else b"\x01\x00")
+        return marker
 
 class _Socks5Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
@@ -50,10 +90,9 @@ class _Socks5Handler(socketserver.BaseRequestHandler):
             methods = _recv_exact(conn, nmethods)
             if ver != 5:
                 return
-            if 0 not in methods:
-                conn.sendall(b"\x05\xff")
+            marker = server.authenticate(conn, methods)
+            if marker is None:
                 return
-            conn.sendall(b"\x05\x00")
             ver, cmd, _rsv, atyp = _recv_exact(conn, 4)
             if atyp == 1:
                 host = socket.inet_ntop(socket.AF_INET, _recv_exact(conn, 4))
@@ -81,7 +120,7 @@ class _Socks5Handler(socketserver.BaseRequestHandler):
             parts = bytes(header).split(b"\r\n", 1)[0].split(b" ")
             if len(parts) != 3 or parts[0] != b"GET" or not parts[2].startswith(b"HTTP/"):
                 return
-            marker = html.escape(server.marker)
+            marker = html.escape(marker)
             body = ("<!doctype html><html><head><meta charset='utf-8'>"
                     f"<title>{marker}</title></head>"
                     f"<body><div id='smoke-marker'>{marker}</div></body></html>").encode()
@@ -144,7 +183,14 @@ def _serve(server: socketserver.BaseServer) -> Iterator[None]:
 def proxy(marker: str, target_port: int) -> Iterator[str]:
     server = _Socks5Server(marker, target_port)
     with _serve(server):
-        yield f"socks5://127.0.0.1:{server.server_address[1]}"
+        yield server.uri
+
+@contextlib.contextmanager
+def auth_proxy(target_port: int, accounts: dict[tuple[bytes, bytes], str]) -> Iterator[_Socks5Server]:
+    server = _Socks5Server("UNEXPECTED_ANONYMOUS", target_port)
+    server.accounts = accounts
+    with _serve(server):
+        yield server
 
 @contextlib.contextmanager
 def origin() -> Iterator[_Canary]:
