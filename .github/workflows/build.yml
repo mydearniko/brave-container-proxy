@@ -1,0 +1,210 @@
+name: Build Brave Containers
+
+on:
+  workflow_dispatch:
+    inputs:
+      resume_run:
+        description: Optional ID of a previous build on main with a Windows checkpoint
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-x64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Portable Brave Windows build
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+      SNAPSHOT: C:\brave-build
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Measure drives and runner environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "Image: $env:ImageOS $env:ImageVersion; workspace: $env:GITHUB_WORKSPACE"
+          Get-CimInstance Win32_ComputerSystem | Format-Table NumberOfLogicalProcessors, @{n='RAMGiB';e={[math]::Round($_.TotalPhysicalMemory/1GB,1)}}
+          Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Format-Table DeviceID, FileSystem, @{n='TotalGiB';e={[math]::Round($_.Size/1GB,1)}}, @{n='FreeGiB';e={[math]::Round($_.FreeSpace/1GB,1)}}
+          $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path -LiteralPath $vswhere) {
+            & $vswhere -all -products * -property installationVersion
+            if ($LASTEXITCODE -ne 0) { throw "vswhere failed ($LASTEXITCODE)" }
+          }
+          $lp = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -ErrorAction SilentlyContinue
+          "LongPathsEnabled: $($lp.LongPathsEnabled)"
+
+      - name: Enable Developer Mode and long paths on hosted runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $devKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          if (-not (Test-Path -LiteralPath $devKey)) { New-Item -Path $devKey -Force | Out-Null }
+          Set-ItemProperty -LiteralPath $devKey -Name 'AllowDevelopmentWithoutDevLicense' -Value 1 -Type DWord
+          Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -Value 1 -Type DWord
+          $check = (Get-ItemProperty -LiteralPath $devKey).AllowDevelopmentWithoutDevLicense
+          if ($check -ne 1) { throw "Developer Mode registry value is $check" }
+
+      - name: Install missing Windows SDK 10.0.28000.0 on hosted runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
+          $installer = ''
+          $includeDir = Join-Path $pf86 'Windows Kits\10\Include\10.0.28000.0'
+          $winHeader = Join-Path $includeDir 'um\Windows.h'
+          $ucrtHeader = Join-Path $includeDir 'ucrt\corecrt.h'
+          $sharedHeader = Join-Path $includeDir 'shared\sdkddkver.h'
+
+          if ((Test-Path -LiteralPath $winHeader) -and (Test-Path -LiteralPath $ucrtHeader) -and (Test-Path -LiteralPath $sharedHeader)) {
+            Write-Host "Windows SDK 10.0.28000.0 already present."
+          } else {
+            $installer = Join-Path $env:TEMP 'winsdksetup-10.0.28000.3231.exe'
+            Invoke-WebRequest -Uri 'https://download.microsoft.com/download/1212c40d-4d67-46b9-a835-3dd8e9bbfcc4/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' -OutFile $installer -UseBasicParsing -TimeoutSec 600
+            $expectedHash = '4BA2DC07EFB5E4804B37C3CF115BDEC0D11AA2AFD178004DCF8501CCAF74C6D3'
+            $actualHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "winsdksetup.exe SHA256 mismatch: expected $expectedHash, got $actualHash"
+            }
+            $proc = Start-Process -FilePath $installer -ArgumentList '/q', '/norestart' -Wait -PassThru
+            Write-Host "winsdksetup.exe exit code: $($proc.ExitCode)"
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+              throw "winsdksetup.exe failed with exit code $($proc.ExitCode)"
+            }
+          }
+
+          if (-not ((Test-Path -LiteralPath $winHeader) -and (Test-Path -LiteralPath $ucrtHeader) -and (Test-Path -LiteralPath $sharedHeader))) {
+            throw "SDK 10.0.28000.0 headers missing under $includeDir after setup."
+          }
+          if ($installer) { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue }
+          Write-Host "Verified SDK 10.0.28000.0 headers in $includeDir"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+          check-latest: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.11
+          run_install: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify checkpoint source
+        if: inputs.resume_run != ''
+        shell: pwsh
+        env:
+          RUN_ID: ${{ inputs.resume_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:RUN_ID -notmatch '^[0-9]+$') { throw 'Expected a numeric run ID' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID" | ConvertFrom-Json
+          if ($run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main' -or
+              $run.path -ne '.github/workflows/build.yml' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw 'Not a trusted Windows build from this repository'
+          }
+
+      - name: Download previous compiler state
+        if: inputs.resume_run != ''
+        uses: actions/download-artifact@v5
+        with:
+          name: windows-objects
+          path: ${{ env.SNAPSHOT }}
+          run-id: ${{ inputs.resume_run }}
+          github-token: ${{ github.token }}
+
+      - name: Compile Brave and package portable zip
+        id: compile
+        shell: powershell
+        timeout-minutes: 300
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT
+
+      - name: Save Siso state and build products after interruption
+        id: save
+        if: ${{ failure() && steps.compile.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          Set-Location D:\bc-ae3cd857c10b\src\out
+          if (!(Test-Path Static\.siso_fs_state) -or !(Test-Path "$env:SNAPSHOT\inputs.jsonl")) {
+            throw 'No incremental state available'
+          }
+          Get-PSDrive C,D | Format-Table Name,Free,Used
+          7z a -t7z -mx=1 -mmt=4 -snl "$env:SNAPSHOT\Static.7z" Static
+          if ($LASTEXITCODE) { throw 'Checkpoint compression failed' }
+
+      - name: Transfer build products to the next Windows job
+        if: ${{ failure() && steps.save.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-objects
+          path: ${{ env.SNAPSHOT }}
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+      - name: Smoke test expanded BraveContainers.zip
+        id: smoke
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE 'dist\BraveContainers.zip'
+          $smokeScript = Join-Path $env:GITHUB_WORKSPACE 'smoke.py'
+          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing $zipPath" }
+          if (-not (Test-Path -LiteralPath $smokeScript)) { throw "Missing $smokeScript" }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP ('smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 10))
+          try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+
+            $braveExe = Join-Path $extractDir 'brave.exe'
+            if (-not (Test-Path -LiteralPath $braveExe)) { throw "brave.exe not found at $braveExe" }
+
+            python -m pip install --upgrade 'playwright==1.66.1'
+            if ($LASTEXITCODE -ne 0) { throw "pip install playwright failed ($LASTEXITCODE)" }
+
+            Push-Location -LiteralPath $extractDir
+            try {
+              python $smokeScript $braveExe
+              if ($LASTEXITCODE -ne 0) { throw "smoke.py failed with exit code $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+            Write-Host 'Smoke test passed.'
+          } finally {
+            if (Test-Path -LiteralPath $extractDir) {
+              Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload BraveContainers.zip
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.smoke.outcome == 'success' && 'BraveContainers' || 'UNVERIFIED-BraveContainers' }}
+          path: ${{ github.workspace }}/dist/BraveContainers.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

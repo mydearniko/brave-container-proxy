@@ -1,0 +1,3803 @@
+diff --git a/app/brave_settings_strings.grdp b/app/brave_settings_strings.grdp
+index 93d10b17a..941312109 100644
+--- a/app/brave_settings_strings.grdp
++++ b/app/brave_settings_strings.grdp
+@@ -146,12 +146,30 @@
+     <message name="IDS_SETTINGS_CONTAINERS_CONTAINER_NAME_PLACEHOLDER" desc="The placeholder for container name input field" formatter_data="webui=Containers">
+       Give your container a name like Work or Personal
+     </message>
++    <message name="IDS_SETTINGS_CONTAINERS_CONTAINER_PROXY_LABEL" desc="The label for the container proxy input field and the proxy summary shown on container rows" formatter_data="webui=Containers">
++      Proxy
++    </message>
++    <message name="IDS_SETTINGS_CONTAINERS_CONTAINER_PROXY_PLACEHOLDER" desc="The placeholder for the container proxy input field" formatter_data="webui=Containers">
++      socks5://127.0.0.1:1080
++    </message>
++    <message name="IDS_SETTINGS_CONTAINERS_CONTAINER_PROXY_HINT" desc="Help text for the container proxy input field" formatter_data="webui=Containers">
++      SOCKS5, HTTP or HTTPS without credentials. Leave blank for the profile default. Saved on this device only. Reload open tabs after changing the proxy.
++    </message>
++    <message name="IDS_SETTINGS_CONTAINERS_CONTAINER_PROXY_INVALID" desc="Inline error shown when the container proxy input is invalid" formatter_data="webui=Containers">
++      Enter a socks5://, http://, or https:// proxy with a port from 1 to 65535, or leave this field empty.
++    </message>
++    <message name="IDS_SETTINGS_CONTAINERS_PROXY_DEFAULT_LABEL" desc="Proxy summary shown on a container row when no proxy is configured" formatter_data="webui=Containers">
++      Default connection
++    </message>
+     <message name="IDS_SETTINGS_CONTAINERS_ERROR_TEMPLATE" desc="The error message template for container operations" formatter_data="webui=Containers">
+       Error: <ph name="ERROR_MESSAGE">$1<ex>Container is not found</ex></ph>
+     </message>
+     <message name="IDS_SETTINGS_CONTAINERS_ERROR_NOT_FOUND" desc="The error if container is not found" formatter_data="webui=Containers">
+       Container is not found
+     </message>
++    <message name="IDS_SETTINGS_CONTAINERS_ERROR_INVALID_PROXY" desc="The error if the container proxy is invalid" formatter_data="webui=Containers">
++      Proxy must be empty or a valid socks5://, http://, or https:// address with an explicit port
++    </message>
+     <message name="IDS_SETTINGS_DRAG_TO_REORDER_LABEL" desc="Accessible label for a list item reorder handle that supports arrow-key movement" formatter_data="webui=Containers">
+       Reorder item. Use arrow keys to move.
+     </message>
+diff --git a/app/resources/brave_generated_resources_ru.xtb b/app/resources/brave_generated_resources_ru.xtb
+index 9f85f9774..726fa6b60 100644
+--- a/app/resources/brave_generated_resources_ru.xtb
++++ b/app/resources/brave_generated_resources_ru.xtb
+@@ -1055,4 +1055,10 @@
+ <translation id="4445964943162061557">Это экспериментальная функция, и она не всегда работает безошибочно.</translation>
+ <translation id="1755255740225670707">лучшее совпадение</translation>
+ <translation id="8445477278091207244">лучшие совпадения</translation>
++<translation id="8461914792118322307">Прокси</translation>
++<translation id="149011052731269874">socks5://127.0.0.1:1080</translation>
++<translation id="1905211921846187902">SOCKS5, HTTP или HTTPS без логина и пароля. Оставьте поле пустым, чтобы использовать настройки профиля. Адрес хранится только на этом устройстве. После смены прокси перезагрузите открытые вкладки.</translation>
++<translation id="8653656876987542340">Укажите адрес с префиксом socks5://, http:// или https:// и портом от 1 до 65535 либо оставьте поле пустым.</translation>
++<translation id="3228433892370472777">Как в профиле</translation>
++<translation id="1349668433898671905">Укажите адрес прокси (socks5://, http:// или https://) с портом либо оставьте поле пустым</translation>
+ </translationbundle>
+\ No newline at end of file
+diff --git a/browser/BUILD.gn b/browser/BUILD.gn
+index 2ce594c7e..5d52bf2d0 100644
+--- a/browser/BUILD.gn
++++ b/browser/BUILD.gn
+@@ -108,6 +108,7 @@ source_set("core") {
+   sources = brave_chrome_browser_sources
+   deps = brave_chrome_browser_deps + [
+            "//brave/browser/download:chromium_impl",
++           "//brave/browser/net:storage_partition_proxy",
+            "//brave/browser/profiles:chromium_impl",
+            "//brave/browser/ssl:chromium_impl",
+            "//brave/browser/ui/sync:chromium_impl",
+diff --git a/browser/brave_content_browser_client.cc b/browser/brave_content_browser_client.cc
+index bc93120de..8152563c1 100644
+--- a/browser/brave_content_browser_client.cc
++++ b/browser/brave_content_browser_client.cc
+@@ -38,6 +38,8 @@
+ #include "brave/browser/net/brave_proxying_url_loader_factory.h"
+ #include "brave/browser/net/brave_proxying_web_socket.h"
+ #include "brave/browser/net/features.h"
++#include "brave/browser/net/storage_partition_proxy_service.h"
++#include "brave/browser/net/storage_partition_proxy_service_factory.h"
+ #include "brave/browser/new_tab/new_tab_shows_navigation_throttle.h"
+ #include "brave/browser/profiles/brave_renderer_updater.h"
+ #include "brave/browser/profiles/brave_renderer_updater_factory.h"
+@@ -139,6 +141,7 @@
+ #include "content/public/browser/service_worker_version_base_info.h"
+ #include "content/public/browser/site_instance.h"
+ #include "content/public/browser/storage_partition.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/weak_document_ptr.h"
+ #include "content/public/browser/web_ui_browser_interface_broker_registry.h"
+ #include "content/public/browser/web_ui_controller_interface_binder.h"
+@@ -615,6 +618,28 @@ bool ShouldBlockOnionRequest(content::BrowserContext* browser_context,
+   return false;
+ }
+ 
++// Returns the config of the loaded partition at `relative_partition_path`.
++// Content adds a partition to its map before creating its network context.
++content::StoragePartitionConfig GetLoadedStoragePartitionConfig(
++    content::BrowserContext* context,
++    bool in_memory,
++    const base::FilePath& relative_partition_path) {
++  CHECK(context);
++  const base::FilePath path =
++      context->GetPath().Append(relative_partition_path);
++  std::optional<content::StoragePartitionConfig> partition_config;
++  context->ForEachLoadedStoragePartition(
++      [&](content::StoragePartition* partition) {
++        if (!partition_config && partition->GetPath() == path &&
++            partition->GetConfig().in_memory() == in_memory) {
++          partition_config = partition->GetConfig();
++        }
++      });
++  // Proxy overrides must not be skipped silently.
++  CHECK(partition_config);
++  return *partition_config;
++}
++
+ }  // namespace
+ 
+ BraveContentBrowserClient::BraveContentBrowserClient() = default;
+@@ -1563,6 +1588,13 @@ void BraveContentBrowserClient::ConfigureNetworkContextParams(
+   ChromeContentBrowserClient::ConfigureNetworkContextParams(
+       context, in_memory, relative_partition_path, network_context_params,
+       cert_verifier_creation_params);
++  if (auto* service = brave::StoragePartitionProxyServiceFactory::GetForProfile(
++          Profile::FromBrowserContext(context))) {
++    service->ConfigureNetworkContextParams(
++        GetLoadedStoragePartitionConfig(context, in_memory,
++                                        relative_partition_path),
++        network_context_params);
++  }
+   // .onion may only be resolved in Tor profiles, where it goes through the
+   // Tor proxy.
+   network_context_params->tor_mode = context->IsTor()
+diff --git a/browser/browser_context_keyed_service_factories.cc b/browser/browser_context_keyed_service_factories.cc
+index 6024d9586..9db927eee 100644
+--- a/browser/browser_context_keyed_service_factories.cc
++++ b/browser/browser_context_keyed_service_factories.cc
+@@ -16,6 +16,7 @@
+ #include "brave/browser/debounce/debounce_service_factory.h"
+ #include "brave/browser/ephemeral_storage/ephemeral_storage_service_factory.h"
+ #include "brave/browser/misc_metrics/profile_misc_metrics_service_factory.h"
++#include "brave/browser/net/storage_partition_proxy_service_factory.h"
+ #include "brave/browser/ntp_background/view_counter_service_factory.h"
+ #include "brave/browser/permissions/permission_lifetime_manager_factory.h"
+ #include "brave/browser/profiles/brave_renderer_updater_factory.h"
+@@ -213,6 +214,7 @@ void EnsureBrowserContextKeyedServiceFactoriesBuilt() {
+ #endif
+ 
+   BraveSyncAlertsServiceFactory::GetInstance();
++  brave::StoragePartitionProxyServiceFactory::GetInstance();
+ 
+ #if BUILDFLAG(ENABLE_CONTAINERS)
+   ContainersServiceFactory::GetInstance();
+diff --git a/browser/net/BUILD.gn b/browser/net/BUILD.gn
+index 4375a8b30..d005f3555 100644
+--- a/browser/net/BUILD.gn
++++ b/browser/net/BUILD.gn
+@@ -176,6 +176,38 @@ source_set("features") {
+   deps = [ "//base" ]
+ }
+ 
++source_set("storage_partition_proxy") {
++  sources = [
++    "storage_partition_proxy_context.cc",
++    "storage_partition_proxy_context.h",
++    "storage_partition_proxy_service.cc",
++    "storage_partition_proxy_service.h",
++    "storage_partition_proxy_service_factory.cc",
++    "storage_partition_proxy_service_factory.h",
++  ]
++
++  deps = [
++    "//base",
++    "//brave/components/containers/buildflags",
++    "//chrome/browser:browser_process",
++    "//chrome/browser/profiles:profile",
++    "//components/keyed_service/core",
++    "//components/prefs",
++    "//components/proxy_config",
++    "//content/public/browser",
++    "//mojo/public/cpp/bindings",
++    "//net",
++    "//services/network/public/mojom",
++  ]
++
++  if (enable_containers) {
++    deps += [
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
++    ]
++  }
++}
++
+ source_set("browser_tests") {
+   testonly = true
+ 
+@@ -194,11 +226,13 @@ source_set("browser_tests") {
+   ]
+   deps = [
+     ":net",
++    ":storage_partition_proxy",
+     "//brave/browser:brave_browser_features",
+     "//brave/components/brave_shields/core/browser",
+     "//brave/components/brave_shields/core/common",
+     "//brave/components/brave_user_agent/browser",
+     "//brave/components/brave_user_agent/common",
++    "//brave/components/containers/buildflags",
+     "//brave/components/geolocation",
+     "//brave/components/global_privacy_control",
+     "//brave/components/query_filter/browser/test_support",
+@@ -232,6 +266,7 @@ source_set("browser_tests") {
+     "//testing/gmock",
+   ]
+   if (!is_android) {
++    sources += [ "storage_partition_proxy_browsertest.cc" ]
+     deps += [
+       "//chrome/test/base:in_process_browser_test",
+       "//chrome/test/base:ui_test_utils",
+@@ -243,6 +278,12 @@ source_set("browser_tests") {
+       "//net/traffic_annotation:test_support",
+     ]
+   }
++  if (enable_containers) {
++    deps += [
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
++    ]
++  }
+   if (enable_extensions_core) {
+     deps += [
+       "//chrome/browser/extensions:test_support",
+@@ -275,12 +316,14 @@ source_set("unit_tests") {
+     "brave_system_request_handler_unittest.cc",
+     "brave_user_agent_network_delegate_helper_unittest.cc",
+     "fake_brave_request_handler.h",
++    "storage_partition_proxy_service_unittest.cc",
+     "url_context_unittest.cc",
+   ]
+ 
+   deps = [
+     ":features",
+     ":net",
++    ":storage_partition_proxy",
+     "//base/test:test_support",
+     "//brave/browser:browser_process",
+     "//brave/components/brave_ads/buildflags",
+@@ -303,6 +346,9 @@ source_set("unit_tests") {
+     "//chrome/test:test_support",
+     "//chrome/test/base:chrome_render_view_host_test_harness",
+     "//chrome/test/base:testing_browser_process",
++    "//components/prefs",
++    "//components/prefs:test_support",
++    "//components/proxy_config",
+     "//components/sync_preferences:test_support",
+     "//content/test:test_support",
+     "//crypto",
+diff --git a/browser/resources/settings/brave_content_page/containers.css b/browser/resources/settings/brave_content_page/containers.css
+index 5269e70ca..a45697367 100644
+--- a/browser/resources/settings/brave_content_page/containers.css
++++ b/browser/resources/settings/brave_content_page/containers.css
+@@ -47,7 +47,9 @@
+ .container .icon-and-label {
+   display: flex;
+   align-items: center;
+-  max-width: calc(100% - 90px);
++  flex: 1;
++  min-width: 0;
++  margin-inline-end: var(--leo-spacing-m);
+   gap: var(--leo-spacing-xl);
+   font: var(--leo-font-default-regular);
+ }
+@@ -59,10 +61,45 @@
+   flex-shrink: 0;
+ }
+ 
++.label-and-proxy {
++  display: flex;
++  flex: 1;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++
+ .container .icon-and-label .label {
+   color: var(--leo-color-text-primary);
+   text-overflow: ellipsis;
+   overflow: hidden;
++  white-space: nowrap;
++}
++
++.proxy-summary {
++  display: flex;
++  align-items: baseline;
++  min-width: 0;
++  gap: 4px;
++  color: var(--leo-color-text-secondary);
++  font: var(--leo-font-small-regular);
++}
++
++.proxy-summary-label {
++  flex-shrink: 0;
++}
++
++.proxy-summary-value {
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  color: var(--leo-color-text-primary);
++}
++
++.container-actions {
++  display: flex;
++  flex-shrink: 0;
+ }
+ 
+ .edit-subsection-label {
+@@ -76,7 +113,8 @@
+   gap: var(--leo-spacing-xl);
+ }
+ 
+-.name-section cr-input {
++.name-section cr-input,
++.proxy-section cr-input {
+   --cr-input-background-color: transparent;
+   --cr-input-border: 1px solid var(--leo-color-divider-subtle);
+   /* Default cr-input uses 8px 8px 0 0 (top-only). Single value rounds all
+@@ -87,10 +125,58 @@
+      highlight the focus highlight. */
+   --cr-input-border-bottom: none;
+ 
++  box-sizing: border-box;
++  display: block;
++  width: 100%;
+   height: 44px;
+   margin-block: var(--leo-spacing-m);
+ }
+ 
++.proxy-section {
++  min-width: 0;
++}
++
++.field-hint {
++  color: var(--leo-color-text-secondary);
++  font: var(--leo-font-small-regular);
++  line-height: 1.4;
++}
++
++.field-error {
++  margin-block-start: 4px;
++  color: var(--leo-color-schemes-error);
++  font: var(--leo-font-small-regular);
++}
++
++@media (max-width: 560px) {
++  .container {
++    align-items: flex-start;
++    flex-wrap: wrap;
++    gap: var(--leo-spacing-m);
++    padding-inline: var(--leo-spacing-l);
++  }
++
++  .container .icon-and-label {
++    flex-basis: 100%;
++    gap: var(--leo-spacing-m);
++    margin-inline-end: 0;
++  }
++
++  .container-actions {
++    margin-inline-start: auto;
++  }
++
++  .proxy-summary {
++    flex-wrap: wrap;
++  }
++
++  .proxy-summary-value {
++    flex: 1 1 100%;
++    white-space: normal;
++    overflow-wrap: anywhere;
++  }
++}
++
+ .background-colors-list,
+ .icons-list {
+   display: flex;
+diff --git a/browser/resources/settings/brave_content_page/containers.html.ts b/browser/resources/settings/brave_content_page/containers.html.ts
+index 095e30c97..3753617ef 100644
+--- a/browser/resources/settings/brave_content_page/containers.html.ts
++++ b/browser/resources/settings/brave_content_page/containers.html.ts
+@@ -3,7 +3,11 @@
+ // License, v. 2.0. If a copy of the MPL was not distributed with this file,
+ // You can obtain one at https://mozilla.org/MPL/2.0/.
+ 
+-import { html, nothing, repeat } from 'chrome://resources/lit/v3_0/lit.rollup.js'
++import {
++  html,
++  nothing,
++  repeat,
++} from 'chrome://resources/lit/v3_0/lit.rollup.js'
+ import { SettingsBraveContentContainersElement } from './containers.js'
+ import { ContainersStrings } from '../brave_generated_resources_webui_strings.js'
+ import { Icon } from '../containers.mojom-webui.js'
+@@ -16,7 +20,10 @@ import './containers_background_chip.js'
+ 
+ export function getHtml(this: SettingsBraveContentContainersElement) {
+   return html`<!--_html_template_start_-->
+-    <settings-section id="containers" page-title="$i18n{SETTINGS_CONTAINERS_SECTION_LABEL}">
++    <settings-section
++      id="containers"
++      page-title="$i18n{SETTINGS_CONTAINERS_SECTION_LABEL}"
++    >
+       <div class="cr-row first two-line">
+         <div class="flex">
+           <localized-link
+@@ -85,9 +92,30 @@ export function getHtml(this: SettingsBraveContentContainersElement) {
+                                 )}"
+                                 disabled
+                               ></settings-brave-content-containers-icon>
+-                              <div class="label">${item.name}</div>
++                              <div class="label-and-proxy">
++                                <div class="label">${item.name}</div>
++                                ${this.proxiesLoaded_
++                                  ? html`
++                                      <div
++                                        class="proxy-summary"
++                                        title="${this.containerProxies_[item.id]
++                                        ?? ''}"
++                                      >
++                                        <span class="proxy-summary-label">
++                                          $i18n{SETTINGS_CONTAINERS_CONTAINER_PROXY_LABEL}
++                                        </span>
++                                        <span
++                                          class="proxy-summary-value"
++                                          dir="auto"
++                                        >
++                                          ${this.proxySummary_(item.id)}
++                                        </span>
++                                      </div>
++                                    `
++                                  : nothing}
++                              </div>
+                             </div>
+-                            <div>
++                            <div class="container-actions">
+                               <cr-icon-button
+                                 @click="${this.onEditContainerClick_}"
+                                 data-id="${item.id}"
+@@ -145,14 +173,50 @@ export function getHtml(this: SettingsBraveContentContainersElement) {
+                       placeholder="$i18n{SETTINGS_CONTAINERS_CONTAINER_NAME_PLACEHOLDER}"
+                       maxlength="20"
+                     >
+-                      <span slot="inline-suffix" class="name-char-counter">
++                      <span
++                        slot="inline-suffix"
++                        class="name-char-counter"
++                      >
+                         ${(this.editingContainer_.name ?? '').length} / 20
+                       </span>
+                     </cr-input>
+                   </section>
++                  <section class="proxy-section">
++                    <div class="edit-subsection-label">
++                      $i18n{SETTINGS_CONTAINERS_CONTAINER_PROXY_LABEL}
++                    </div>
++                    <cr-input
++                      id="containerProxy"
++                      .value="${this.editDialogProxy_}"
++                      @input="${this.onContainerProxyInput_}"
++                      placeholder="$i18n{SETTINGS_CONTAINERS_CONTAINER_PROXY_PLACEHOLDER}"
++                      aria-label="$i18n{SETTINGS_CONTAINERS_CONTAINER_PROXY_LABEL}"
++                      aria-describedby="containerProxyHint"
++                      .invalid="${this.isEditDialogProxyInvalid_}"
++                      autocomplete="off"
++                      spellcheck="false"
++                    >
++                    </cr-input>
++                    <div
++                      id="containerProxyHint"
++                      class="field-hint"
++                    >
++                      $i18n{SETTINGS_CONTAINERS_CONTAINER_PROXY_HINT}
++                    </div>
++                    ${this.isEditDialogProxyInvalid_
++                      ? html`
++                          <div
++                            class="field-error"
++                            role="alert"
++                          >
++                            $i18n{SETTINGS_CONTAINERS_CONTAINER_PROXY_INVALID}
++                          </div>
++                        `
++                      : nothing}
++                  </section>
+                   <section class="background-colors-section">
+                     <div class="edit-subsection-label">
+-                        $i18n{SETTINGS_CONTAINERS_CONTAINER_COLOR_LABEL}
++                      $i18n{SETTINGS_CONTAINERS_CONTAINER_COLOR_LABEL}
+                     </div>
+                     <div class="background-colors-list">
+                       ${backgroundColors.map(
+@@ -170,7 +234,7 @@ export function getHtml(this: SettingsBraveContentContainersElement) {
+                   </section>
+                   <section class="icons-section">
+                     <div class="edit-subsection-label">
+-                        $i18n{SETTINGS_CONTAINERS_CONTAINER_ICON_LABEL}
++                      $i18n{SETTINGS_CONTAINERS_CONTAINER_ICON_LABEL}
+                     </div>
+                     <div class="icons-list">
+                       ${[...Array(Icon.MAX_VALUE - Icon.MIN_VALUE + 1).keys()]
+@@ -182,19 +246,20 @@ export function getHtml(this: SettingsBraveContentContainersElement) {
+                                 this.editingContainer_!.backgroundColor,
+                               )}"
+                               icon=${item}
+-                              ?selected="${item === this.editingContainer_!.icon}"
++                              ?selected="${item
++                              === this.editingContainer_!.icon}"
+                               @icon-selected="${this.onContainersIconSelected_}"
+                             ></settings-brave-content-containers-icon>
+                           `,
+                         )}
+-                    </section>
+-                  </div>
++                    </div>
++                  </section>
+                 </div>
+                 ${this.editDialogError_
+-                    ? html`
+-                        <div class="error-message">${this.editDialogError_}</div>
+-                      `
+-                    : nothing}
++                  ? html`
++                      <div class="error-message">${this.editDialogError_}</div>
++                    `
++                  : nothing}
+               </div>
+               <div slot="button-container">
+                 <cr-button
+@@ -206,9 +271,10 @@ export function getHtml(this: SettingsBraveContentContainersElement) {
+                 <cr-button
+                   class="action-button"
+                   @click="${this.onSaveContainerFromDialogClick_}"
+-                  ?disabled="${
+-                    !this.editingContainer_?.name || this.isEditDialogNameInvalid_
+-                  }"
++                  ?disabled="${!this.editingContainer_?.name
++                  || this.isEditDialogNameInvalid_
++                  || !this.proxiesLoaded_
++                  || this.isEditDialogProxyInvalid_}"
+                 >
+                   $i18n{save}
+                 </cr-button>
+@@ -236,7 +302,9 @@ export function getHtml(this: SettingsBraveContentContainersElement) {
+                 </div>
+                 ${this.deleteDialogError_
+                   ? html`
+-                      <div class="error-message">${this.deleteDialogError_}</div>
++                      <div class="error-message">
++                        ${this.deleteDialogError_}
++                      </div>
+                     `
+                   : nothing}
+               </div>
+diff --git a/browser/resources/settings/brave_content_page/containers.ts b/browser/resources/settings/brave_content_page/containers.ts
+index b807f39d9..2e6e0a787 100644
+--- a/browser/resources/settings/brave_content_page/containers.ts
++++ b/browser/resources/settings/brave_content_page/containers.ts
+@@ -84,6 +84,18 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+       isEditDialogNameInvalid_: {
+         type: Boolean,
+       },
++      isEditDialogProxyInvalid_: {
++        type: Boolean,
++      },
++      editDialogProxy_: {
++        type: String,
++      },
++      containerProxies_: {
++        type: Object,
++      },
++      proxiesLoaded_: {
++        type: Boolean,
++      },
+       editDialogError_: {
+         type: String,
+       },
+@@ -94,6 +106,9 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+   }
+ 
+   private browserProxy = ContainersSettingsHandlerBrowserProxy.getInstance()
++  private editDialogProxyDirty_ = false
++  private saveContainerPending_ = false
++  private proxiesRequestId_ = 0
+   accessor containersEnabledPref_:
+     | chrome.settingsPrivate.PrefObject<boolean>
+     | undefined
+@@ -103,6 +118,10 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+   accessor editingContainer_: Container | undefined
+   accessor deletingContainer_: Container | undefined
+   accessor isEditDialogNameInvalid_ = false
++  accessor isEditDialogProxyInvalid_ = false
++  accessor editDialogProxy_ = ''
++  accessor containerProxies_: { [id: string]: string } = {}
++  accessor proxiesLoaded_ = false
+   accessor editDialogError_: string | undefined
+   accessor deleteDialogError_: string | undefined
+ 
+@@ -139,6 +158,28 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+   onContainersListUpdated_(containers: Container[]) {
+     this.containersList_ = containers
+     this.onReorderableItemsUpdated_()
++    this.refreshContainerProxies_()
++  }
++
++  private refreshContainerProxies_() {
++    const requestId = ++this.proxiesRequestId_
++    // Disallow saving while proxies are refreshing; keep containerProxies_
++    // unchanged so existing summaries keep their values until fresh data lands.
++    this.proxiesLoaded_ = false
++    this.browserProxy.handler.getContainerProxies().then(({ proxies }) => {
++      if (requestId !== this.proxiesRequestId_) {
++        return
++      }
++      this.containerProxies_ = proxies
++      this.proxiesLoaded_ = true
++      // Hydrate an untouched dialog draft once proxies arrive. Never replace a
++      // draft the user has already edited.
++      if (this.editingContainer_ && !this.editDialogProxyDirty_) {
++        this.setEditDialogProxy_(
++          this.containerProxies_[this.editingContainer_.id] ?? '',
++        )
++      }
++    })
+   }
+ 
+   override getReorderableIds_(): string[] {
+@@ -210,14 +251,18 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+       icon: Icon.kDefault,
+       backgroundColor: backgroundColors[0],
+     }
++    this.isEditDialogNameInvalid_ = false
+     this.editDialogError_ = undefined
++    this.setEditDialogProxy_('')
+   }
+ 
+   onEditContainerClick_(e: Event) {
+     const id = (e.currentTarget as HTMLElement).dataset['id']
+     assert(id)
+     this.editingContainer_ = this.containersList_.find((c) => c.id === id)
++    this.isEditDialogNameInvalid_ = false
+     this.editDialogError_ = undefined
++    this.setEditDialogProxy_(this.containerProxies_[id] ?? '')
+   }
+ 
+   onDeleteContainerClick_(e: Event) {
+@@ -230,12 +275,19 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+   onDialogClose_() {
+     this.editingContainer_ = undefined
+     this.deletingContainer_ = undefined
++    this.setEditDialogProxy_('')
+   }
+ 
+   onCancelDialogClick_() {
+     this.onDialogClose_()
+   }
+ 
++  private setEditDialogProxy_(proxy: string) {
++    this.editDialogProxy_ = proxy
++    this.editDialogProxyDirty_ = false
++    this.isEditDialogProxyInvalid_ = false
++  }
++
+   onContainerNameInput_(e: InputEvent) {
+     assert(this.editingContainer_)
+     const input = e.target as CrInputElement
+@@ -246,6 +298,14 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+     this.isEditDialogNameInvalid_ = input.invalid
+   }
+ 
++  onContainerProxyInput_(e: InputEvent) {
++    const input = e.target as CrInputElement
++    this.editDialogProxy_ = input.value
++    this.editDialogProxyDirty_ = true
++    this.isEditDialogProxyInvalid_ = !this.isValidContainerProxy_(input.value)
++    this.editDialogError_ = undefined
++  }
++
+   onContainersIconSelected_(event: IconSelectedEvent) {
+     assert(this.editingContainer_)
+     this.editingContainer_ = {
+@@ -264,25 +324,133 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+ 
+   async onSaveContainerFromDialogClick_() {
+     assert(this.editingContainer_)
+-    if (!this.editingContainer_.id) {
+-      const { error } = await this.browserProxy.handler.addContainer(
+-        this.editingContainer_,
+-      )
+-      if (!error) {
+-        this.editingContainer_ = undefined
++    if (this.saveContainerPending_ || !this.proxiesLoaded_) {
++      return
++    }
++    if (!this.isValidContainerProxy_(this.editDialogProxy_)) {
++      this.isEditDialogProxyInvalid_ = true
++      return
++    }
++    this.saveContainerPending_ = true
++    try {
++      if (!this.editingContainer_.id) {
++        const { error } = await this.browserProxy.handler.addContainer(
++          this.editingContainer_,
++          this.editDialogProxy_,
++        )
++        if (!error) {
++          this.editingContainer_ = undefined
++          this.setEditDialogProxy_('')
++        } else {
++          this.editDialogError_ = this.formatError_(error)
++        }
+       } else {
+-        this.editDialogError_ = this.formatError_(error)
++        const { error } = await this.browserProxy.handler.updateContainer(
++          this.editingContainer_,
++          this.editDialogProxy_,
++        )
++        if (!error) {
++          this.editingContainer_ = undefined
++          this.setEditDialogProxy_('')
++        } else {
++          this.editDialogError_ = this.formatError_(error)
++        }
+       }
++    } finally {
++      this.saveContainerPending_ = false
++    }
++  }
++
++  private isValidContainerProxy_(value: string): boolean {
++    if (!value) {
++      return true
++    }
++
++    let authority: string
++    if (value.startsWith('socks5://')) {
++      authority = value.slice(9)
++    } else if (value.startsWith('http://')) {
++      authority = value.slice(7)
++    } else if (value.startsWith('https://')) {
++      authority = value.slice(8)
+     } else {
+-      const { error } = await this.browserProxy.handler.updateContainer(
+-        this.editingContainer_,
+-      )
+-      if (!error) {
+-        this.editingContainer_ = undefined
+-      } else {
+-        this.editDialogError_ = this.formatError_(error)
++      return false
++    }
++
++    // Reject whitespace, control characters, and delimiters that could carry
++    // credentials, paths, or proxy fallback/bypass lists.
++    if (/[\x00-\x20\x7f\/\\?#@;,=]/.test(authority)) {
++      return false
++    }
++
++    let host: string
++    let port: string
++    if (authority.startsWith('[')) {
++      const close = authority.indexOf(']')
++      if (close <= 1 || authority.slice(close + 1, close + 2) !== ':') {
++        return false
++      }
++      host = authority.slice(0, close + 1)
++      port = authority.slice(close + 2)
++      if (!/^[0-9a-fA-F:.]+$/.test(host.slice(1, -1))) {
++        return false
++      }
++    } else {
++      const colon = authority.lastIndexOf(':')
++      if (
++        colon <= 0
++        || authority.indexOf(':') !== colon
++        || authority.includes('[')
++        || authority.includes(']')
++      ) {
++        return false
++      }
++      host = authority.slice(0, colon)
++      port = authority.slice(colon + 1)
++      if (
++        !/^[a-zA-Z0-9._\u0080-\uFFFF-]+$/.test(host)
++        || host.toLowerCase() === 'direct'
++        || host.toLowerCase() === 'bypass'
++      ) {
++        return false
+       }
+     }
++
++    if (!/^\d{1,5}$/.test(port)) {
++      return false
++    }
++    const portNumber = Number(port)
++    if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
++      return false
++    }
++
++    // Validate and canonicalize the host with a standard http scheme, since
++    // URL treats socks5:// as a non-special scheme. Default ports are omitted
++    // from url.port, so the explicit port range is checked above.
++    try {
++      const url = new URL('http://' + host + ':' + port)
++      if (url.username !== '' || url.password !== '') {
++        return false
++      }
++      if (host.startsWith('[')) {
++        return url.hostname.startsWith('[') && url.hostname.endsWith(']')
++      }
++      return (
++        url.hostname.length > 0
++        && !url.hostname.includes(':')
++        && !url.hostname.includes('[')
++        && !url.hostname.includes(']')
++      )
++    } catch {
++      return false
++    }
++  }
++
++  proxySummary_(id: string): string {
++    return (
++      this.containerProxies_[id]
++      || this.i18n(ContainersStrings.SETTINGS_CONTAINERS_PROXY_DEFAULT_LABEL)
++    )
+   }
+ 
+   async onDeleteContainerFromDialogClick_() {
+@@ -307,11 +475,15 @@ export class SettingsBraveContentContainersElement extends SettingsBraveContentC
+     let errorMessage = ''
+     switch (error) {
+       case ContainerOperationError.kNotFound:
+-        // This is the only error we expect in normal operation.
+         errorMessage = this.i18n(
+           ContainersStrings.SETTINGS_CONTAINERS_ERROR_NOT_FOUND,
+         )
+         break
++      case ContainerOperationError.kInvalidProxy:
++        errorMessage = this.i18n(
++          ContainersStrings.SETTINGS_CONTAINERS_ERROR_INVALID_PROXY,
++        )
++        break
+       default:
+         // These errors are not expected and should be fixed. Just display the
+         // error code for debugging.
+diff --git a/components/containers/core/browser/BUILD.gn b/components/containers/core/browser/BUILD.gn
+index 486e3321b..9dc689efe 100644
+--- a/components/containers/core/browser/BUILD.gn
++++ b/components/containers/core/browser/BUILD.gn
+@@ -10,6 +10,7 @@ assert(enable_containers)
+ static_library("browser") {
+   public = [
+     "command_line_container.h",
++    "container_proxy.h",
+     "container_specifier.h",
+     "containers_service.h",
+     "containers_service_observer.h",
+@@ -22,6 +23,7 @@ static_library("browser") {
+ 
+   sources = [
+     "command_line_container.cc",
++    "container_proxy.cc",
+     "containers_service.cc",
+     "containers_settings_handler.cc",
+     "default_containers_list.cc",
+@@ -54,6 +56,7 @@ static_library("browser") {
+     "//components/pref_registry",
+     "//components/prefs",
+     "//components/user_prefs",
++    "//net",
+     "//net/base/registry_controlled_domains",
+     "//services/network/public/cpp",
+     "//skia",
+diff --git a/components/containers/core/browser/containers_service.cc b/components/containers/core/browser/containers_service.cc
+index 626d5ee8a..dd948b8eb 100644
+--- a/components/containers/core/browser/containers_service.cc
++++ b/components/containers/core/browser/containers_service.cc
+@@ -5,6 +5,8 @@
+ 
+ #include "brave/components/containers/core/browser/containers_service.h"
+ 
++#include <string>
++#include <string_view>
+ #include <utility>
+ #include <variant>
+ #include <vector>
+@@ -22,9 +24,47 @@
+ #include "brave/components/containers/core/browser/unknown_container.h"
+ #include "brave/components/containers/core/mojom/containers.mojom.h"
+ #include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ 
+ namespace containers {
+ 
++namespace {
++
++// Removes proxy entries for containers that are neither in the synced list
++// nor referenced by a locally used snapshot. Snapshots in
++// kLocallyUsedContainers are kept until storage cleanup, so proxies for
++// containers with open tabs are retained.
++void PruneStaleContainerProxies(PrefService& prefs) {
++  const base::DictValue& proxies = prefs.GetDict(prefs::kContainerProxies);
++  if (proxies.empty()) {
++    return;
++  }
++
++  // Parse the synced list once rather than per proxy entry.
++  base::flat_set<std::string> live_ids;
++  for (const auto& container : GetContainersFromPrefs(prefs)) {
++    live_ids.insert(container->id);
++  }
++
++  std::vector<std::string> stale_ids;
++  for (const auto& item : proxies) {
++    const std::string& id = item.first;
++    if (!live_ids.contains(id) && !HasLocallyUsedContainerInPrefs(prefs, id)) {
++      stale_ids.push_back(id);
++    }
++  }
++  if (stale_ids.empty()) {
++    return;
++  }
++
++  ScopedDictPrefUpdate update(&prefs, prefs::kContainerProxies);
++  for (const std::string& id : stale_ids) {
++    update->Remove(id);
++  }
++}
++
++}  // namespace
++
+ ContainersService::ContainersService(PrefService* prefs,
+                                      bool is_off_the_record,
+                                      std::unique_ptr<Delegate> delegate)
+@@ -39,6 +79,7 @@ ContainersService::ContainersService(PrefService* prefs,
+       base::BindRepeating(&ContainersService::OnSyncedContainersChanged,
+                           base::Unretained(this)));
+ 
++  PruneStaleContainerProxies(*prefs_);
+   ScheduleOrphanedContainersCleanup();
+ }
+ 
+@@ -168,6 +209,7 @@ mojom::NewTabTargetPtr ContainersService::GetNewTabTarget() const {
+ void ContainersService::OnSyncedContainersChanged() {
+   RefreshLocallyUsedContainersFromSyncedList();
+   ClearNewTabTargetIfContainerRemoved();
++  PruneStaleContainerProxies(*prefs_);
+   observers_.Notify(&ContainersServiceObserver::OnContainersListChanged);
+ }
+ 
+@@ -297,6 +339,7 @@ void ContainersService::OnContainerStorageDeleted(const std::string& id,
+   if (!GetContainerFromPrefs(*prefs_, id)) {
+     RemoveLocallyUsedContainerFromPrefs(id, *prefs_);
+   }
++  PruneStaleContainerProxies(*prefs_);
+ }
+ 
+ }  // namespace containers
+diff --git a/components/containers/core/browser/containers_settings_handler.cc b/components/containers/core/browser/containers_settings_handler.cc
+index 6e1f6d746..5955f1fa0 100644
+--- a/components/containers/core/browser/containers_settings_handler.cc
++++ b/components/containers/core/browser/containers_settings_handler.cc
+@@ -8,10 +8,14 @@
+ #include <algorithm>
+ #include <utility>
+ 
++#include "base/auto_reset.h"
++#include "base/containers/flat_map.h"
+ #include "base/uuid.h"
++#include "brave/components/containers/core/browser/container_proxy.h"
+ #include "brave/components/containers/core/browser/pref_names.h"
+ #include "brave/components/containers/core/browser/prefs.h"
+ #include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
+ #include "third_party/re2/src/re2/re2.h"
+ 
+@@ -34,6 +38,42 @@ bool IsBackgroundColorValid(SkColor color) {
+   return SkColorGetA(color) == SK_AlphaOPAQUE;
+ }
+ 
++base::flat_map<std::string, std::string> ReadContainerProxyMapForList(
++    const PrefService& prefs) {
++  base::flat_map<std::string, std::string> proxies;
++  const base::DictValue& stored_proxies =
++      prefs.GetDict(prefs::kContainerProxies);
++  for (const auto& container : GetContainersFromPrefs(prefs)) {
++    const std::string* proxy = stored_proxies.FindString(container->id);
++    if (proxy && !proxy->empty() && IsValidContainerProxy(*proxy)) {
++      proxies.emplace(container->id, *proxy);
++    }
++  }
++  return proxies;
++}
++
++void WriteContainerProxyEntry(const std::string& id,
++                              const std::string& proxy,
++                              PrefService& prefs) {
++  const base::DictValue& stored_proxies =
++      prefs.GetDict(prefs::kContainerProxies);
++  if (proxy.empty()) {
++    if (!stored_proxies.contains(id)) {
++      return;
++    }
++    ScopedDictPrefUpdate update(&prefs, prefs::kContainerProxies);
++    update->Remove(id);
++    return;
++  }
++
++  if (const std::string* current = stored_proxies.FindString(id);
++      current && *current == proxy) {
++    return;
++  }
++  ScopedDictPrefUpdate update(&prefs, prefs::kContainerProxies);
++  update->Set(id, proxy);
++}
++
+ }  // namespace
+ 
+ ContainersSettingsHandler::ContainersSettingsHandler(PrefService* prefs)
+@@ -45,6 +85,10 @@ ContainersSettingsHandler::ContainersSettingsHandler(PrefService* prefs)
+       prefs::kContainersList,
+       base::BindRepeating(&ContainersSettingsHandler::OnContainersChanged,
+                           base::Unretained(this)));
++  pref_change_registrar_.Add(
++      prefs::kContainerProxies,
++      base::BindRepeating(&ContainersSettingsHandler::OnContainersChanged,
++                          base::Unretained(this)));
+   pref_change_registrar_.Add(
+       prefs::kNewTabTarget,
+       base::BindRepeating(&ContainersSettingsHandler::OnNewTabTargetChanged,
+@@ -64,6 +108,7 @@ void ContainersSettingsHandler::GetContainers(GetContainersCallback callback) {
+ }
+ 
+ void ContainersSettingsHandler::AddContainer(mojom::ContainerPtr container,
++                                             const std::string& proxy,
+                                              AddContainerCallback callback) {
+   if (!container->id.empty()) {
+     std::move(callback).Run(mojom::ContainerOperationError::kIdShouldBeEmpty);
+@@ -75,15 +120,28 @@ void ContainersSettingsHandler::AddContainer(mojom::ContainerPtr container,
+     return;
+   }
+ 
++  if (!IsValidContainerProxy(proxy)) {
++    std::move(callback).Run(mojom::ContainerOperationError::kInvalidProxy);
++    return;
++  }
++
+   auto containers = GetContainersFromPrefs(*prefs_);
+   container->id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+-  containers.push_back(std::move(container));
+-  SetContainersToPrefs(std::move(containers), *prefs_);
++  {
++    base::AutoReset<bool> updating(&is_updating_, true);
++    // Store the proxy before publishing the new id so observers never see a
++    // container without its configured proxy.
++    WriteContainerProxyEntry(container->id, proxy, *prefs_);
++    containers.push_back(std::move(container));
++    SetContainersToPrefs(std::move(containers), *prefs_);
++  }
++  OnContainersChanged();
+   std::move(callback).Run(std::nullopt);
+ }
+ 
+ void ContainersSettingsHandler::UpdateContainer(
+     mojom::ContainerPtr container,
++    const std::string& proxy,
+     UpdateContainerCallback callback) {
+   if (container->id.empty()) {
+     std::move(callback).Run(mojom::ContainerOperationError::kIdShouldBeSet);
+@@ -95,17 +153,34 @@ void ContainersSettingsHandler::UpdateContainer(
+     return;
+   }
+ 
++  if (!IsValidContainerProxy(proxy)) {
++    std::move(callback).Run(mojom::ContainerOperationError::kInvalidProxy);
++    return;
++  }
++
+   auto containers = GetContainersFromPrefs(*prefs_);
+   auto it = std::ranges::find(containers, container->id, &mojom::Container::id);
+   if (it == containers.end()) {
+     std::move(callback).Run(mojom::ContainerOperationError::kNotFound);
+     return;
+   }
+-  *it = std::move(container);
+-  SetContainersToPrefs(std::move(containers), *prefs_);
++  // Update the proxy before publishing the container changes so observers
++  // always see the new proxy with the updated container.
++  {
++    base::AutoReset<bool> updating(&is_updating_, true);
++    WriteContainerProxyEntry(container->id, proxy, *prefs_);
++    *it = std::move(container);
++    SetContainersToPrefs(std::move(containers), *prefs_);
++  }
++  OnContainersChanged();
+   std::move(callback).Run(std::nullopt);
+ }
+ 
++void ContainersSettingsHandler::GetContainerProxies(
++    GetContainerProxiesCallback callback) {
++  std::move(callback).Run(ReadContainerProxyMapForList(*prefs_));
++}
++
+ void ContainersSettingsHandler::RemoveContainer(
+     const std::string& id,
+     RemoveContainerCallback callback) {
+@@ -199,6 +274,9 @@ ContainersSettingsHandler::ValidateEditableContainerProperties(
+ }
+ 
+ void ContainersSettingsHandler::OnContainersChanged() {
++  if (is_updating_) {
++    return;
++  }
+   // Notify UI about container list changes (from this window or others).
+   if (ui_) {
+     ui_->OnContainersChanged(GetContainersFromPrefs(*prefs_));
+diff --git a/components/containers/core/browser/containers_settings_handler.h b/components/containers/core/browser/containers_settings_handler.h
+index 701b10f33..ecf329a56 100644
+--- a/components/containers/core/browser/containers_settings_handler.h
++++ b/components/containers/core/browser/containers_settings_handler.h
+@@ -36,12 +36,17 @@ class ContainersSettingsHandler : public mojom::ContainersSettingsHandler {
+   void BindUI(mojo::PendingRemote<mojom::ContainersSettingsUI> ui) override;
+   // Retrieves the current list of containers from preferences.
+   void GetContainers(GetContainersCallback callback) override;
+-  // Creates a new container or updates an existing one.
++  // Creates a new container with the given proxy (empty inherits profile
++  // proxy settings).
+   void AddContainer(mojom::ContainerPtr container,
++                    const std::string& proxy,
+                     AddContainerCallback callback) override;
+-  // Updates an existing container.
++  // Updates an existing container and its proxy.
+   void UpdateContainer(mojom::ContainerPtr container,
++                       const std::string& proxy,
+                        UpdateContainerCallback callback) override;
++  // Returns configured proxies keyed by container id.
++  void GetContainerProxies(GetContainerProxiesCallback callback) override;
+   // Removes a container and all its associated data. Returns async response
+   // after data cleanup is complete.
+   void RemoveContainer(const std::string& id,
+@@ -73,6 +78,10 @@ class ContainersSettingsHandler : public mojom::ContainersSettingsHandler {
+   // Watches for changes to container-related preferences.
+   PrefChangeRegistrar pref_change_registrar_;
+ 
++  // True while a handler-initiated multi-pref update is in progress, so the
++  // UI is notified once after all related prefs are written.
++  bool is_updating_ = false;
++
+   base::WeakPtrFactory<ContainersSettingsHandler> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/containers/core/browser/containers_settings_handler_unittest.cc b/components/containers/core/browser/containers_settings_handler_unittest.cc
+index 6a75628f9..fbf6e6261 100644
+--- a/components/containers/core/browser/containers_settings_handler_unittest.cc
++++ b/components/containers/core/browser/containers_settings_handler_unittest.cc
+@@ -10,9 +10,14 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/containers/flat_map.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/test/bind.h"
+ #include "base/test/scoped_feature_list.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
++#include "base/values.h"
+ #include "brave/components/containers/core/browser/pref_names.h"
+ #include "brave/components/containers/core/browser/prefs.h"
+ #include "brave/components/containers/core/browser/prefs_registration.h"
+@@ -29,6 +34,8 @@ namespace containers {
+ 
+ namespace {
+ 
++using ProxyMap = base::flat_map<std::string, std::string>;
++
+ constexpr struct {
+   const char* name;
+   const bool is_valid;
+@@ -64,10 +71,17 @@ class MockContainersSettingsObserver : public mojom::ContainersSettingsUI {
+     }
+   }
+ 
++  void set_on_containers_changed(base::RepeatingClosure callback) {
++    on_containers_changed_ = std::move(callback);
++  }
++
+   void OnContainersChanged(
+       std::vector<mojom::ContainerPtr> containers) override {
+     last_containers_ = std::move(containers);
+     containers_changed_count_++;
++    if (on_containers_changed_) {
++      on_containers_changed_.Run();
++    }
+   }
+ 
+   const std::vector<mojom::ContainerPtr>& last_containers() const {
+@@ -93,6 +107,7 @@ class MockContainersSettingsObserver : public mojom::ContainersSettingsUI {
+   mojo::Receiver<mojom::ContainersSettingsUI> receiver_{this};
+   std::vector<mojom::ContainerPtr> last_containers_;
+   int containers_changed_count_ = 0;
++  base::RepeatingClosure on_containers_changed_;
+   mojom::NewTabTargetPtr last_new_tab_target_;
+   int new_tab_target_changed_count_ = 0;
+ };
+@@ -188,7 +203,7 @@ TEST_F(ContainersSettingsHandlerTest, AddContainer) {
+   handler_->AddContainer(
+       mojom::Container::New("", "Test Container", mojom::Icon::kPersonal,
+                             SK_ColorWHITE),
+-      error_future.GetCallback());
++      "", error_future.GetCallback());
+   EXPECT_EQ(std::nullopt, error_future.Take());
+ 
+   base::test::TestFuture<std::vector<mojom::ContainerPtr>> future;
+@@ -199,6 +214,7 @@ TEST_F(ContainersSettingsHandlerTest, AddContainer) {
+   EXPECT_EQ("Test Container", containers[0]->name);
+   EXPECT_EQ(mojom::Icon::kPersonal, containers[0]->icon);
+   EXPECT_EQ(SK_ColorWHITE, containers[0]->background_color);
++  EXPECT_EQ(0u, prefs_.GetDict(prefs::kContainerProxies).size());
+ 
+   EXPECT_EQ(1, mock_observer_->containers_changed_count());
+ 
+@@ -206,7 +222,7 @@ TEST_F(ContainersSettingsHandlerTest, AddContainer) {
+   handler_->AddContainer(
+       mojom::Container::New("test-id", "", mojom::Icon::kPersonal,
+                             SK_ColorWHITE),
+-      error_future.GetCallback());
++      "", error_future.GetCallback());
+   EXPECT_EQ(mojom::ContainerOperationError::kIdShouldBeEmpty,
+             error_future.Take());
+ 
+@@ -215,7 +231,7 @@ TEST_F(ContainersSettingsHandlerTest, AddContainer) {
+     handler_->AddContainer(
+         mojom::Container::New("", test_name.name, mojom::Icon::kPersonal,
+                               SK_ColorWHITE),
+-        error_future.GetCallback());
++        "", error_future.GetCallback());
+     EXPECT_EQ(test_name.is_valid
+                   ? std::nullopt
+                   : std::optional<mojom::ContainerOperationError>(
+@@ -229,7 +245,7 @@ TEST_F(ContainersSettingsHandlerTest, AddContainer) {
+     handler_->AddContainer(
+         mojom::Container::New("", "Invalid icon", mojom::Icon(icon),
+                               SK_ColorWHITE),
+-        error_future.GetCallback());
++        "", error_future.GetCallback());
+     EXPECT_EQ(mojom::ContainerOperationError::kInvalidIcon,
+               error_future.Take());
+   }
+@@ -239,7 +255,7 @@ TEST_F(ContainersSettingsHandlerTest, AddContainer) {
+        {SK_ColorBLACK - 1, SK_ColorWHITE + 1, SkColorSetA(SK_ColorWHITE, 0)}) {
+     handler_->AddContainer(mojom::Container::New("", "Invalid icon",
+                                                  mojom::Icon::kPersonal, color),
+-                           error_future.GetCallback());
++                           "", error_future.GetCallback());
+     EXPECT_EQ(mojom::ContainerOperationError::kInvalidBackgroundColor,
+               error_future.Take());
+   }
+@@ -252,7 +268,7 @@ TEST_F(ContainersSettingsHandlerTest, UpdateContainer) {
+   handler_->AddContainer(
+       mojom::Container::New("", "Original Name", mojom::Icon::kPersonal,
+                             SK_ColorWHITE),
+-      error_future.GetCallback());
++      "", error_future.GetCallback());
+   EXPECT_EQ(std::nullopt, error_future.Take());
+ 
+   // Get the container with generated ID
+@@ -264,7 +280,7 @@ TEST_F(ContainersSettingsHandlerTest, UpdateContainer) {
+   // Update the container
+   auto updated = mojom::Container::New(containers[0]->id, "Updated Name",
+                                        mojom::Icon::kBanking, SK_ColorMAGENTA);
+-  handler_->UpdateContainer(std::move(updated), error_future.GetCallback());
++  handler_->UpdateContainer(std::move(updated), "", error_future.GetCallback());
+   EXPECT_EQ(std::nullopt, error_future.Take());
+ 
+   // Verify update
+@@ -282,13 +298,13 @@ TEST_F(ContainersSettingsHandlerTest, UpdateContainer) {
+   handler_->UpdateContainer(
+       mojom::Container::New("non-existing-id", "name", mojom::Icon::kPersonal,
+                             SK_ColorWHITE),
+-      error_future.GetCallback());
++      "", error_future.GetCallback());
+   EXPECT_EQ(mojom::ContainerOperationError::kNotFound, error_future.Take());
+ 
+   // Empty ID.
+   handler_->UpdateContainer(
+       mojom::Container::New("", "name", mojom::Icon::kPersonal, SK_ColorWHITE),
+-      error_future.GetCallback());
++      "", error_future.GetCallback());
+   EXPECT_EQ(mojom::ContainerOperationError::kIdShouldBeSet,
+             error_future.Take());
+ 
+@@ -297,7 +313,7 @@ TEST_F(ContainersSettingsHandlerTest, UpdateContainer) {
+     handler_->UpdateContainer(
+         mojom::Container::New(containers[0]->id, test_name.name,
+                               mojom::Icon::kPersonal, SK_ColorWHITE),
+-        error_future.GetCallback());
++        "", error_future.GetCallback());
+     EXPECT_EQ(test_name.is_valid
+                   ? std::nullopt
+                   : std::optional<mojom::ContainerOperationError>(
+@@ -311,7 +327,7 @@ TEST_F(ContainersSettingsHandlerTest, UpdateContainer) {
+     handler_->UpdateContainer(
+         mojom::Container::New(containers[0]->id, "Invalid icon",
+                               mojom::Icon(icon), SK_ColorWHITE),
+-        error_future.GetCallback());
++        "", error_future.GetCallback());
+     EXPECT_EQ(mojom::ContainerOperationError::kInvalidIcon,
+               error_future.Take());
+   }
+@@ -322,12 +338,277 @@ TEST_F(ContainersSettingsHandlerTest, UpdateContainer) {
+     handler_->UpdateContainer(
+         mojom::Container::New(containers[0]->id, "Invalid icon",
+                               mojom::Icon::kPersonal, color),
+-        error_future.GetCallback());
++        "", error_future.GetCallback());
+     EXPECT_EQ(mojom::ContainerOperationError::kInvalidBackgroundColor,
+               error_future.Take());
+   }
+ }
+ 
++TEST_F(ContainersSettingsHandlerTest,
++       AddContainer_ProxyStoredBeforePublishing) {
++  constexpr char kProxy[] = "socks5://proxy.example:1080";
++  std::vector<int> proxy_counts_at_notification;
++  mock_observer_.set_on_containers_changed(base::BindLambdaForTesting([&] {
++    proxy_counts_at_notification.push_back(
++        prefs_.GetDict(prefs::kContainerProxies).size());
++  }));
++
++  base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
++      error_future;
++  handler_->AddContainer(
++      mojom::Container::New("", "Proxy Container", mojom::Icon::kPersonal,
++                            SK_ColorWHITE),
++      kProxy, error_future.GetCallback());
++  EXPECT_EQ(std::nullopt, error_future.Take());
++
++  // The proxy is persisted before the UI is notified about the new container.
++  EXPECT_EQ(1, mock_observer_->containers_changed_count());
++  ASSERT_EQ(1u, proxy_counts_at_notification.size());
++  EXPECT_EQ(1, proxy_counts_at_notification[0]);
++
++  base::test::TestFuture<std::vector<mojom::ContainerPtr>> containers_future;
++  handler_->GetContainers(containers_future.GetCallback());
++  std::vector<mojom::ContainerPtr> containers = containers_future.Take();
++  ASSERT_EQ(1u, containers.size());
++  const std::string id = containers[0]->id;
++
++  // The proxy lives in its own pref, not in the synced container list.
++  const base::ListValue& synced_list = prefs_.GetList(prefs::kContainersList);
++  ASSERT_EQ(1u, synced_list.size());
++  ASSERT_TRUE(synced_list[0].is_dict());
++  const base::DictValue& synced_dict = synced_list[0].GetDict();
++  EXPECT_FALSE(synced_dict.contains("proxy"));
++
++  const base::DictValue& stored_proxies =
++      prefs_.GetDict(prefs::kContainerProxies);
++  const std::string* stored_proxy = stored_proxies.FindString(id);
++  ASSERT_TRUE(stored_proxy);
++  EXPECT_EQ(kProxy, *stored_proxy);
++
++  base::test::TestFuture<ProxyMap> proxies_future;
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_EQ((ProxyMap{{id, kProxy}}), proxies_future.Take());
++
++  // Changes to the synced list do not clobber the proxy mapping.
++  containers[0]->name = "Renamed Outside";
++  SetContainersToPrefs(containers, prefs_);
++  EXPECT_EQ(2, mock_observer_->containers_changed_count());
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_EQ((ProxyMap{{id, kProxy}}), proxies_future.Take());
++}
++
++TEST_F(ContainersSettingsHandlerTest,
++       AddContainer_RejectsInvalidProxyWithoutMutation) {
++  for (const char* proxy :
++       {"socks5://proxy.example", "socks4://proxy.example:1080",
++        "http://proxy.example:0", "https://proxy.example:70000",
++        "http://user:pass@proxy.example:8080", "http://proxy.example:8080/path",
++        "http://proxy.example:8080?x=1", "http://proxy.example:8080#frag",
++        "ftp://proxy.example:21", "not a proxy"}) {
++    base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
++        error_future;
++    handler_->AddContainer(
++        mojom::Container::New("", "Invalid Proxy", mojom::Icon::kPersonal,
++                              SK_ColorWHITE),
++        proxy, error_future.GetCallback());
++    EXPECT_EQ(mojom::ContainerOperationError::kInvalidProxy,
++              error_future.Take())
++        << proxy;
++  }
++
++  base::test::TestFuture<std::vector<mojom::ContainerPtr>> containers_future;
++  handler_->GetContainers(containers_future.GetCallback());
++  EXPECT_TRUE(containers_future.Take().empty());
++
++  base::test::TestFuture<ProxyMap> proxies_future;
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_TRUE(proxies_future.Take().empty());
++  EXPECT_EQ(0u, prefs_.GetDict(prefs::kContainerProxies).size());
++  EXPECT_EQ(0, mock_observer_->containers_changed_count());
++}
++
++TEST_F(ContainersSettingsHandlerTest,
++       UpdateContainer_RejectsInvalidProxyWithoutPartialEdit) {
++  constexpr char kProxy[] = "http://proxy.example:8080";
++  base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
++      error_future;
++  handler_->AddContainer(
++      mojom::Container::New("", "Original", mojom::Icon::kPersonal,
++                            SK_ColorWHITE),
++      kProxy, error_future.GetCallback());
++  ASSERT_EQ(std::nullopt, error_future.Take());
++
++  base::test::TestFuture<std::vector<mojom::ContainerPtr>> containers_future;
++  handler_->GetContainers(containers_future.GetCallback());
++  std::vector<mojom::ContainerPtr> containers = containers_future.Take();
++  ASSERT_EQ(1u, containers.size());
++  const std::string id = containers[0]->id;
++  const int changed_count = mock_observer_->containers_changed_count();
++
++  handler_->UpdateContainer(
++      mojom::Container::New(id, "Partially Updated", mojom::Icon::kBanking,
++                            SK_ColorRED),
++      "socks5://proxy.example", error_future.GetCallback());
++  EXPECT_EQ(mojom::ContainerOperationError::kInvalidProxy, error_future.Take());
++
++  handler_->GetContainers(containers_future.GetCallback());
++  containers = containers_future.Take();
++  ASSERT_EQ(1u, containers.size());
++  EXPECT_EQ("Original", containers[0]->name);
++  EXPECT_EQ(mojom::Icon::kPersonal, containers[0]->icon);
++  EXPECT_EQ(SK_ColorWHITE, containers[0]->background_color);
++
++  base::test::TestFuture<ProxyMap> proxies_future;
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_EQ((ProxyMap{{id, kProxy}}), proxies_future.Take());
++  EXPECT_EQ(changed_count, mock_observer_->containers_changed_count());
++}
++
++TEST_F(ContainersSettingsHandlerTest, UpdateContainer_ProxyLifecycle) {
++  constexpr char kFirstProxy[] = "socks5://first.example:1080";
++  constexpr char kSecondProxy[] = "https://second.example:443";
++  base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
++      error_future;
++  handler_->AddContainer(
++      mojom::Container::New("", "Proxy Container", mojom::Icon::kPersonal,
++                            SK_ColorWHITE),
++      kFirstProxy, error_future.GetCallback());
++  ASSERT_EQ(std::nullopt, error_future.Take());
++
++  base::test::TestFuture<std::vector<mojom::ContainerPtr>> containers_future;
++  handler_->GetContainers(containers_future.GetCallback());
++  std::vector<mojom::ContainerPtr> containers = containers_future.Take();
++  ASSERT_EQ(1u, containers.size());
++  const std::string id = containers[0]->id;
++
++  // Updating the proxy replaces the stored value.
++  handler_->UpdateContainer(
++      mojom::Container::New(id, "Renamed", mojom::Icon::kWork, SK_ColorRED),
++      kSecondProxy, error_future.GetCallback());
++  EXPECT_EQ(std::nullopt, error_future.Take());
++
++  base::test::TestFuture<ProxyMap> proxies_future;
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_EQ((ProxyMap{{id, kSecondProxy}}), proxies_future.Take());
++  EXPECT_EQ(2, mock_observer_->containers_changed_count());
++
++  // An empty proxy removes the stored value.
++  handler_->UpdateContainer(
++      mojom::Container::New(id, "Renamed", mojom::Icon::kWork, SK_ColorRED), "",
++      error_future.GetCallback());
++  EXPECT_EQ(std::nullopt, error_future.Take());
++
++  const base::DictValue& stored_proxies =
++      prefs_.GetDict(prefs::kContainerProxies);
++  EXPECT_FALSE(stored_proxies.contains(id));
++  EXPECT_EQ(0u, stored_proxies.size());
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_TRUE(proxies_future.Take().empty());
++  EXPECT_EQ(3, mock_observer_->containers_changed_count());
++}
++
++TEST_F(ContainersSettingsHandlerTest, GetContainerProxies_FiltersStaleEntries) {
++  std::vector<mojom::ContainerPtr> containers;
++  containers.push_back(mojom::Container::New(
++      "id-1", "First", mojom::Icon::kPersonal, SK_ColorWHITE));
++  containers.push_back(mojom::Container::New(
++      "id-2", "Second", mojom::Icon::kPersonal, SK_ColorWHITE));
++  SetContainersToPrefs(containers, prefs_);
++
++  prefs_.SetDict(prefs::kContainerProxies,
++                 base::DictValue()
++                     .Set("id-1", "socks5://configured.example:1080")
++                     .Set("id-2", "not a proxy")
++                     .Set("stale-id", "http://stale.example:8080"));
++
++  base::test::TestFuture<ProxyMap> proxies_future;
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_EQ((ProxyMap{{"id-1", "socks5://configured.example:1080"}}),
++            proxies_future.Take());
++
++  // Removing the configured container drops its proxy from the returned map
++  // even though the pref still holds the entry.
++  base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
++      error_future;
++  handler_->RemoveContainer("id-1", error_future.GetCallback());
++  ASSERT_EQ(std::nullopt, error_future.Take());
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_TRUE(proxies_future.Take().empty());
++}
++
++TEST_F(ContainersSettingsHandlerTest, ReorderContainers_PreservesProxies) {
++  const std::vector<std::pair<std::string, std::string>> containers_to_add = {
++      {"First", "socks5://first.example:1080"},
++      {"Second", "http://second.example:8080"},
++      {"Third", "https://third.example:443"}};
++  base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
++      error_future;
++  for (const auto& [name, proxy] : containers_to_add) {
++    handler_->AddContainer(
++        mojom::Container::New("", name, mojom::Icon::kPersonal, SK_ColorWHITE),
++        proxy, error_future.GetCallback());
++    EXPECT_EQ(std::nullopt, error_future.Take());
++  }
++
++  base::test::TestFuture<std::vector<mojom::ContainerPtr>> containers_future;
++  handler_->GetContainers(containers_future.GetCallback());
++  std::vector<mojom::ContainerPtr> containers = containers_future.Take();
++  ASSERT_EQ(3u, containers.size());
++  const std::vector<std::string> ids = {containers[0]->id, containers[1]->id,
++                                        containers[2]->id};
++
++  base::test::TestFuture<ProxyMap> proxies_future;
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  const ProxyMap proxies_before_reorder = proxies_future.Take();
++  ASSERT_EQ(3u, proxies_before_reorder.size());
++
++  handler_->ReorderContainers({ids[2], ids[0], ids[1]},
++                              error_future.GetCallback());
++  EXPECT_EQ(std::nullopt, error_future.Take());
++
++  handler_->GetContainers(containers_future.GetCallback());
++  containers = containers_future.Take();
++  ASSERT_EQ(3u, containers.size());
++  EXPECT_EQ(ids[2], containers[0]->id);
++  EXPECT_EQ(ids[0], containers[1]->id);
++  EXPECT_EQ(ids[1], containers[2]->id);
++
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_EQ(proxies_before_reorder, proxies_future.Take());
++}
++
++TEST_F(ContainersSettingsHandlerTest, ExternalProxyChangeNotifies) {
++  base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
++      error_future;
++  handler_->AddContainer(
++      mojom::Container::New("", "Proxy Container", mojom::Icon::kPersonal,
++                            SK_ColorWHITE),
++      "", error_future.GetCallback());
++  ASSERT_EQ(std::nullopt, error_future.Take());
++
++  base::test::TestFuture<std::vector<mojom::ContainerPtr>> containers_future;
++  handler_->GetContainers(containers_future.GetCallback());
++  std::vector<mojom::ContainerPtr> containers = containers_future.Take();
++  ASSERT_EQ(1u, containers.size());
++  const std::string id = containers[0]->id;
++  EXPECT_EQ(1, mock_observer_->containers_changed_count());
++
++  prefs_.SetDict(prefs::kContainerProxies,
++                 base::DictValue().Set(id, "socks5://proxy.example:1080"));
++  EXPECT_EQ(2, mock_observer_->containers_changed_count());
++
++  prefs_.SetDict(prefs::kContainerProxies,
++                 base::DictValue().Set(id, "http://proxy.example:8080"));
++  EXPECT_EQ(3, mock_observer_->containers_changed_count());
++
++  prefs_.SetDict(prefs::kContainerProxies, base::DictValue());
++  EXPECT_EQ(4, mock_observer_->containers_changed_count());
++
++  base::test::TestFuture<ProxyMap> proxies_future;
++  handler_->GetContainerProxies(proxies_future.GetCallback<const ProxyMap&>());
++  EXPECT_TRUE(proxies_future.Take().empty());
++}
++
+ TEST_F(ContainersSettingsHandlerTest, RemoveContainer) {
+   // Add a container
+   base::test::TestFuture<std::optional<mojom::ContainerOperationError>>
+@@ -335,7 +616,7 @@ TEST_F(ContainersSettingsHandlerTest, RemoveContainer) {
+   handler_->AddContainer(
+       mojom::Container::New("", "Test Container", mojom::Icon::kPersonal,
+                             SK_ColorWHITE),
+-      error_future.GetCallback());
++      "", error_future.GetCallback());
+   EXPECT_EQ(std::nullopt, error_future.Take());
+ 
+   // Get the container with generated ID
+@@ -375,7 +656,7 @@ TEST_F(ContainersSettingsHandlerTest, ReorderContainers) {
+   for (const char* name : {"First", "Second", "Third"}) {
+     handler_->AddContainer(
+         mojom::Container::New("", name, mojom::Icon::kPersonal, SK_ColorWHITE),
+-        error_future.GetCallback());
++        "", error_future.GetCallback());
+     EXPECT_EQ(std::nullopt, error_future.Take());
+   }
+ 
+diff --git a/components/containers/core/browser/pref_names.h b/components/containers/core/browser/pref_names.h
+index 38cc517e7..999504b63 100644
+--- a/components/containers/core/browser/pref_names.h
++++ b/components/containers/core/browser/pref_names.h
+@@ -23,6 +23,11 @@ inline constexpr char kLocallyUsedContainers[] = "brave.containers.used";
+ // open. Empty means no container. Local, like kLocallyUsedContainers.
+ inline constexpr char kNewTabTarget[] = "brave.containers.new_tab_target";
+ 
++// Local-only (non-syncable) dictionary mapping container id to its fixed proxy
++// URI string. Only an absent entry inherits the profile's proxy settings: an
++// empty key is ignored, and an empty or malformed URI value blocks traffic.
++inline constexpr char kContainerProxies[] = "brave.containers.proxies";
++
+ }  // namespace containers::prefs
+ 
+ #endif  // BRAVE_COMPONENTS_CONTAINERS_CORE_BROWSER_PREF_NAMES_H_
+diff --git a/components/containers/core/browser/prefs_registration.cc b/components/containers/core/browser/prefs_registration.cc
+index 4be036a34..47564c19b 100644
+--- a/components/containers/core/browser/prefs_registration.cc
++++ b/components/containers/core/browser/prefs_registration.cc
+@@ -35,6 +35,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
+   registry->RegisterDictionaryPref(prefs::kLocallyUsedContainers);
+   registry->RegisterDictionaryPref(prefs::kNewTabTarget);
++  registry->RegisterDictionaryPref(prefs::kContainerProxies);
+ }
+ 
+ }  // namespace containers
+diff --git a/components/containers/core/mojom/containers.mojom b/components/containers/core/mojom/containers.mojom
+index 14557380f..6e99c5b33 100644
+--- a/components/containers/core/mojom/containers.mojom
++++ b/components/containers/core/mojom/containers.mojom
+@@ -71,6 +71,8 @@ enum ContainerOperationError {
+   kInvalidBackgroundColor,
+   // The container was not found.
+   kNotFound,
++  // The container proxy is invalid.
++  kInvalidProxy,
+ };
+ 
+ // Interface for settings UI -> browser communication. This interface allows the
+@@ -85,11 +87,20 @@ interface ContainersSettingsHandler {
+   // containers
+   GetContainers() => (array<Container> containers);
+ 
+-  // Creates a new container.
+-  AddContainer(Container container) => (ContainerOperationError? error);
++  // Creates a new container. `proxy` is a fixed proxy URI
++  // (socks5://host:port, http://host:port, or https://host:port), or an empty
++  // string to inherit the profile's proxy settings.
++  AddContainer(Container container, string proxy) =>
++      (ContainerOperationError? error);
++
++  // Updates an existing container. `proxy` follows the same rules as
++  // AddContainer; an empty string removes the container's proxy.
++  UpdateContainer(Container container, string proxy) =>
++      (ContainerOperationError? error);
+ 
+-  // Updates an existing container.
+-  UpdateContainer(Container container) => (ContainerOperationError? error);
++  // Retrieves the configured proxies for the current containers, keyed by
++  // container id. Containers without a proxy are omitted.
++  GetContainerProxies() => (map<string, string> proxies);
+ 
+   // Removes a container by its ID.
+   RemoveContainer(string id) => (ContainerOperationError? error);
+@@ -110,8 +121,9 @@ interface ContainersSettingsHandler {
+ // browser process to notify the settings UI about changes to the containers
+ // list.
+ interface ContainersSettingsUI {
+-  // Notifies the settings UI when the containers list is modified. This ensures
+-  // the UI stays in sync with the browser-side container state.
++  // Notifies the settings UI when the containers list or any container proxy
++  // is modified. This ensures the UI stays in sync with the browser-side
++  // container state.
+   // - `containers`: Updated list of all containers.
+   OnContainersChanged(array<Container> containers);
+   // Called when the new-tab target changes (from this window or others).
+diff --git a/browser/net/storage_partition_proxy_browsertest.cc b/browser/net/storage_partition_proxy_browsertest.cc
+new file mode 100644
+index 000000000..d4c9f66f7
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_browsertest.cc
+@@ -0,0 +1,420 @@
++/* Copyright (c) 2026 The Brave Authors. All rights reserved.
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/test/test_future.h"
++#include "base/values.h"
++#include "brave/browser/net/storage_partition_proxy_service.h"
++#include "brave/browser/net/storage_partition_proxy_service_factory.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#include "brave/components/tor/buildflags/buildflags.h"
++#include "chrome/browser/net/profile_network_context_service.h"
++#include "chrome/browser/net/profile_network_context_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/test/base/in_process_browser_test.h"
++#include "components/prefs/pref_service.h"
++#include "components/proxy_config/proxy_config_dictionary.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "net/base/load_flags.h"
++#include "net/dns/mock_host_resolver.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "net/test/embedded_test_server/http_request.h"
++#include "net/test/embedded_test_server/http_response.h"
++#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "ui/base/window_open_disposition.h"
++#include "url/gurl.h"
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/browser/pref_names.h"
++#endif
++
++#if BUILDFLAG(ENABLE_TOR)
++#include "brave/browser/tor/tor_profile_manager.h"
++#endif
++
++namespace brave {
++namespace {
++
++constexpr char kPartitionDomain[] = "proxytest";
++
++std::unique_ptr<net::test_server::HttpResponse> Response(
++    const std::string& label,
++    const net::test_server::HttpRequest& request) {
++  auto response = std::make_unique<net::test_server::BasicHttpResponse>();
++  response->set_code(net::HTTP_OK);
++  response->AddCustomHeader("Cache-Control", "no-store");
++  if (request.GetURL().path() == "/worker.js") {
++    response->set_content_type("application/javascript");
++    response->set_content(
++        "onmessage = async () => {"
++        "  postMessage(await (await fetch('/label')).text());"
++        "};");
++  } else {
++    response->set_content_type("text/html");
++    response->set_content(label);
++  }
++  return response;
++}
++
++}  // namespace
++
++class StoragePartitionProxyBrowserTest : public InProcessBrowserTest {
++ protected:
++  void SetUpOnMainThread() override {
++    InProcessBrowserTest::SetUpOnMainThread();
++    host_resolver()->AddRule("proxy-target.test", "127.0.0.1");
++    origin_.RegisterRequestHandler(base::BindRepeating(&Response, "direct"));
++    proxy_a_.RegisterRequestHandler(base::BindRepeating(&Response, "proxy-a"));
++    proxy_b_.RegisterRequestHandler(base::BindRepeating(&Response, "proxy-b"));
++    proxy_c_.RegisterRequestHandler(base::BindRepeating(&Response, "proxy-c"));
++    ASSERT_TRUE(origin_.Start());
++    ASSERT_TRUE(proxy_a_.Start());
++    ASSERT_TRUE(proxy_b_.Start());
++    ASSERT_TRUE(proxy_c_.Start());
++    SetGlobalProxy(proxy_a_);
++  }
++
++  void SetGlobalProxy(const net::EmbeddedTestServer& proxy) {
++    browser()->GetProfile()->GetPrefs()->SetDict(
++        proxy_config::prefs::kProxy,
++        ProxyConfigDictionary::CreateFixedServers(
++            "http://" + proxy.host_port_pair().ToString(), ""));
++    Flush();
++  }
++
++  void SetConfig(const content::StoragePartitionConfig& partition_config,
++                 const net::ProxyConfigWithAnnotation& config,
++                 Profile* profile = nullptr) {
++    profile = profile ? profile : browser()->GetProfile();
++    StoragePartitionProxyServiceFactory::GetForProfile(profile)->SetProxyConfig(
++        partition_config, config,
++        StoragePartitionProxyService::Precedence::
++            kOverrideExtensionAndCommandLine);
++    Flush(profile);
++  }
++
++  void SetConfig(content::StoragePartition* partition,
++                 const net::ProxyConfigWithAnnotation& config,
++                 Profile* profile = nullptr) {
++    SetConfig(partition->GetConfig(), config, profile);
++  }
++
++  void SetProxy(const content::StoragePartitionConfig& partition_config,
++                const net::EmbeddedTestServer& proxy,
++                Profile* profile = nullptr) {
++    net::ProxyConfig config;
++    config.proxy_rules().ParseFromString("http://" +
++                                         proxy.host_port_pair().ToString());
++    SetConfig(
++        partition_config,
++        net::ProxyConfigWithAnnotation(config, TRAFFIC_ANNOTATION_FOR_TESTS),
++        profile);
++  }
++
++  void SetProxy(content::StoragePartition* partition,
++                const net::EmbeddedTestServer& proxy,
++                Profile* profile = nullptr) {
++    SetProxy(partition->GetConfig(), proxy, profile);
++  }
++
++  void ClearProxy(content::StoragePartition* partition) {
++    auto* profile = browser()->GetProfile();
++    StoragePartitionProxyServiceFactory::GetForProfile(profile)
++        ->ClearProxyConfig(partition->GetConfig());
++    Flush(profile);
++  }
++
++  void Flush(Profile* profile = nullptr) {
++    profile = profile ? profile : browser()->GetProfile();
++    ProfileNetworkContextServiceFactory::GetForContext(profile)
++        ->FlushProxyConfigMonitorForTesting();
++    StoragePartitionProxyServiceFactory::GetForProfile(profile)
++        ->FlushForTesting();
++  }
++
++  content::StoragePartitionConfig Config(
++      const char* id,
++      Profile* profile = nullptr,
++      bool in_memory = false,
++      const char* domain = kPartitionDomain) {
++    profile = profile ? profile : browser()->GetProfile();
++    return content::StoragePartitionConfig::Create(profile, domain, id,
++                                                   in_memory);
++  }
++
++  content::StoragePartition* Partition(const char* id,
++                                       Profile* profile = nullptr,
++                                       bool in_memory = false,
++                                       const char* domain = kPartitionDomain) {
++    profile = profile ? profile : browser()->GetProfile();
++    return profile->GetStoragePartition(Config(id, profile, in_memory, domain));
++  }
++
++  std::optional<std::string> Fetch(content::StoragePartition* partition) {
++    auto request = std::make_unique<network::ResourceRequest>();
++    request->url = origin_.GetURL("proxy-target.test", "/label");
++    request->load_flags = net::LOAD_DISABLE_CACHE;
++    auto loader = network::SimpleURLLoader::Create(
++        std::move(request), TRAFFIC_ANNOTATION_FOR_TESTS);
++    base::test::TestFuture<std::optional<std::string>> body;
++    loader->DownloadToString(
++        partition->GetURLLoaderFactoryForBrowserProcess().get(),
++        body.GetCallback(), 1024);
++    return body.Take();
++  }
++
++  net::EmbeddedTestServer origin_, proxy_a_, proxy_b_, proxy_c_;
++};
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       RoutesAndUpdatesPerPartition) {
++  auto* custom = Partition("custom");
++  SetProxy(custom, proxy_b_);
++  auto* inherited = Partition("inherit");
++  auto* ordinary = browser()->GetProfile()->GetDefaultStoragePartition();
++  EXPECT_EQ(Fetch(custom), "proxy-b");
++  EXPECT_EQ(Fetch(inherited), "proxy-a");
++  EXPECT_EQ(Fetch(ordinary), "proxy-a");
++
++  SetGlobalProxy(proxy_b_);
++  EXPECT_EQ(Fetch(inherited), "proxy-b");
++  SetConfig(custom, net::ProxyConfigWithAnnotation::CreateDirect());
++  EXPECT_EQ(Fetch(custom), "direct");
++  EXPECT_EQ(Fetch(ordinary), "proxy-b");
++  ClearProxy(custom);
++  EXPECT_EQ(Fetch(custom), "proxy-b");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       MultiplePartitionsUseDifferentProxies) {
++  auto* first = Partition("first");
++  auto* second = Partition("second");
++  auto* first_in_memory = Partition("first", nullptr, /*in_memory=*/true);
++  auto* inherited = Partition("inherit");
++  auto* ordinary = browser()->GetProfile()->GetDefaultStoragePartition();
++  SetProxy(first, proxy_b_);
++  SetProxy(second, proxy_c_);
++  SetConfig(first_in_memory, net::ProxyConfigWithAnnotation::CreateDirect());
++  EXPECT_EQ(Fetch(first), "proxy-b");
++  EXPECT_EQ(Fetch(second), "proxy-c");
++  EXPECT_EQ(Fetch(first_in_memory), "direct");
++  EXPECT_EQ(Fetch(inherited), "proxy-a");
++  EXPECT_EQ(Fetch(ordinary), "proxy-a");
++
++  // Swapping proxies updates each partition independently.
++  SetProxy(first, proxy_c_);
++  SetProxy(second, proxy_b_);
++  EXPECT_EQ(Fetch(first), "proxy-c");
++  EXPECT_EQ(Fetch(second), "proxy-b");
++  EXPECT_EQ(Fetch(first_in_memory), "direct");
++
++  // Profile updates only reach inheriting partitions.
++  SetGlobalProxy(proxy_b_);
++  EXPECT_EQ(Fetch(first), "proxy-c");
++  EXPECT_EQ(Fetch(inherited), "proxy-b");
++  EXPECT_EQ(Fetch(ordinary), "proxy-b");
++
++  ClearProxy(first);
++  EXPECT_EQ(Fetch(first), "proxy-b");
++  EXPECT_EQ(Fetch(second), "proxy-b");
++  EXPECT_EQ(Fetch(first_in_memory), "direct");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       OverrideAppliesToPartitionCreatedLater) {
++  const auto config = Config("later");
++  ASSERT_FALSE(browser()->GetProfile()->GetStoragePartition(
++      config, /*can_create=*/false));
++  SetProxy(config, proxy_b_);
++  EXPECT_EQ(Fetch(Partition("later")), "proxy-b");
++  EXPECT_EQ(Fetch(Partition("other")), "proxy-a");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       BlobUrlFallbackVariantsShareOverride) {
++  // Disk-backed variants would contend for the same on-disk databases.
++  auto fallback_config = Config("blob", nullptr, /*in_memory=*/true);
++  fallback_config.set_fallback_to_partition_domain_for_blob_urls(
++      content::StoragePartitionConfig::FallbackMode::
++          kFallbackPartitionInMemory);
++  auto* partition = Partition("blob", nullptr, /*in_memory=*/true);
++  auto* fallback_partition =
++      browser()->GetProfile()->GetStoragePartition(fallback_config);
++  // Content keeps a separate partition object for each fallback mode.
++  ASSERT_NE(partition, fallback_partition);
++  SetProxy(partition, proxy_b_);
++  EXPECT_EQ(Fetch(partition), "proxy-b");
++  EXPECT_EQ(Fetch(fallback_partition), "proxy-b");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       SurvivesNetworkServiceCrash) {
++  auto* partition = Partition("custom");
++  SetProxy(partition, proxy_b_);
++  ASSERT_EQ(Fetch(partition), "proxy-b");
++  SimulateNetworkServiceCrash();
++  EXPECT_EQ(Fetch(partition), "proxy-b");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       PrivateSettingsStaySeparate) {
++  auto* regular = Partition("custom");
++  SetProxy(regular, proxy_a_);
++  auto* private_profile =
++      browser()->GetProfile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
++  auto* private_partition = Partition("custom", private_profile);
++  SetProxy(private_partition, proxy_b_, private_profile);
++  EXPECT_EQ(Fetch(regular), "proxy-a");
++  EXPECT_EQ(Fetch(private_partition), "proxy-b");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       InMemoryAndDiskPartitionsStaySeparate) {
++  auto* disk = Partition("same");
++  auto* memory = Partition("same", nullptr, true);
++  ASSERT_EQ(disk->GetPath(), memory->GetPath());
++  SetProxy(disk, proxy_a_);
++  SetProxy(memory, proxy_b_);
++  EXPECT_EQ(Fetch(disk), "proxy-a");
++  EXPECT_EQ(Fetch(memory), "proxy-b");
++  ClearProxy(memory);
++  EXPECT_EQ(Fetch(memory), "proxy-a");
++  EXPECT_EQ(Fetch(disk), "proxy-a");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       PartitionDomainsStaySeparate) {
++  auto* a = Partition("same", nullptr, false, "domaina");
++  auto* b = Partition("same", nullptr, false, "domainb");
++  SetProxy(a, proxy_b_);
++  EXPECT_EQ(Fetch(a), "proxy-b");
++  EXPECT_EQ(Fetch(b), "proxy-a");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       DefaultPartitionSupportsOverrides) {
++  auto* partition = browser()->GetProfile()->GetDefaultStoragePartition();
++  SetProxy(partition, proxy_b_);
++  EXPECT_EQ(Fetch(partition), "proxy-b");
++  ClearProxy(partition);
++  EXPECT_EQ(Fetch(partition), "proxy-a");
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       WorkerRequestsUseProxy) {
++  SetProxy(Partition("worker"), proxy_b_);
++  NavigateParams params(browser(), origin_.GetURL("proxy-target.test", "/page"),
++                        ui::PAGE_TRANSITION_TYPED);
++  params.storage_partition_config = content::StoragePartitionConfig::Create(
++      browser()->GetProfile(), kPartitionDomain, "worker", false);
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
++  Navigate(&params);
++  auto* contents = browser()->tab_strip_model()->GetActiveWebContents();
++  ASSERT_TRUE(content::WaitForLoadStop(contents));
++  EXPECT_EQ("proxy-b", content::EvalJs(contents, R"(
++    new Promise((resolve, reject) => {
++      const worker = new Worker('/worker.js');
++      worker.onmessage = event => {
++        worker.terminate();
++        resolve(event.data);
++      };
++      worker.onerror = reject;
++      worker.postMessage('fetch');
++    })
++  )"));
++}
++
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       EmptyProxyListBlocksRequests) {
++  net::ProxyConfig blocked;
++  blocked.proxy_rules().type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
++  blocked.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
++  auto* partition = Partition("blocked");
++  SetConfig(partition, net::ProxyConfigWithAnnotation(
++                           blocked, TRAFFIC_ANNOTATION_FOR_TESTS));
++  EXPECT_FALSE(Fetch(partition));
++}
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       ContainerProxyPrefsBindPartitions) {
++  auto* prefs = browser()->GetProfile()->GetPrefs();
++  prefs->SetDict(
++      containers::prefs::kContainerProxies,
++      base::DictValue()
++          .Set("container-b", "http://" + proxy_b_.host_port_pair().ToString())
++          .Set("container-c",
++               "http://" + proxy_c_.host_port_pair().ToString()));
++  Flush();
++
++  // Stored container proxies apply when the partitions are first created.
++  auto* first = Partition("container-b", nullptr, false,
++                          containers::kContainersStoragePartitionDomain);
++  auto* second = Partition("container-c", nullptr, false,
++                           containers::kContainersStoragePartitionDomain);
++  auto* same_id_other_domain = Partition("container-b");
++  EXPECT_EQ(Fetch(first), "proxy-b");
++  EXPECT_EQ(Fetch(second), "proxy-c");
++  EXPECT_EQ(Fetch(same_id_other_domain), "proxy-a");
++
++  // Changing an entry updates a loaded partition; removing one restores
++  // inheritance of the profile proxy.
++  prefs->SetDict(
++      containers::prefs::kContainerProxies,
++      base::DictValue().Set("container-b",
++                            "http://" + proxy_c_.host_port_pair().ToString()));
++  Flush();
++  EXPECT_EQ(Fetch(first), "proxy-c");
++  EXPECT_EQ(Fetch(second), "proxy-a");
++  EXPECT_EQ(Fetch(same_id_other_domain), "proxy-a");
++
++  SetGlobalProxy(proxy_b_);
++  EXPECT_EQ(Fetch(first), "proxy-c");
++  EXPECT_EQ(Fetch(second), "proxy-b");
++  EXPECT_EQ(Fetch(same_id_other_domain), "proxy-b");
++
++  // Malformed entries fail closed instead of inheriting the global proxy
++  // ("proxy-b") or connecting directly.
++  prefs->SetDict(containers::prefs::kContainerProxies,
++                 base::DictValue()
++                     .Set("container-b", "not a proxy")
++                     .Set("container-c", ""));
++  Flush();
++  EXPECT_FALSE(Fetch(first));
++  EXPECT_FALSE(Fetch(second));
++  EXPECT_EQ(Fetch(same_id_other_domain), "proxy-b");
++}
++#endif  // BUILDFLAG(ENABLE_CONTAINERS)
++
++#if BUILDFLAG(ENABLE_TOR)
++IN_PROC_BROWSER_TEST_F(StoragePartitionProxyBrowserTest,
++                       TorProfilesHaveNoService) {
++  Profile* tor_profile =
++      TorProfileManager::GetInstance().GetTorProfile(browser()->GetProfile());
++  ASSERT_TRUE(tor_profile->IsTor());
++  // Creating a partition configures its network context through the factory.
++  Partition("custom", tor_profile);
++  EXPECT_FALSE(StoragePartitionProxyServiceFactory::GetForProfile(tor_profile));
++}
++#endif  // BUILDFLAG(ENABLE_TOR)
++
++}  // namespace brave
+diff --git a/browser/net/storage_partition_proxy_context.cc b/browser/net/storage_partition_proxy_context.cc
+new file mode 100644
+index 000000000..39e59b04d
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_context.cc
+@@ -0,0 +1,146 @@
++/* Copyright (c) 2026 The Brave Authors. All rights reserved.
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#include "brave/browser/net/storage_partition_proxy_context.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "net/proxy_resolution/proxy_config.h"
++
++namespace brave {
++
++StoragePartitionProxyService::Context::Context(
++    StoragePartitionProxyService& owner,
++    content::StoragePartitionConfig partition_config,
++    network::mojom::NetworkContextParams* params)
++    : owner_(owner),
++      partition_config_(std::move(partition_config)),
++      inherited_config_(std::move(params->initial_proxy_config)) {
++  if (params->proxy_config_client_receiver) {
++    inherited_receiver_.Bind(std::move(params->proxy_config_client_receiver));
++  }
++  if (params->proxy_error_client) {
++    inherited_error_client_.Bind(std::move(params->proxy_error_client));
++  }
++  params->proxy_error_client = error_receiver_.BindNewPipeAndPassRemote();
++  params->proxy_config_client_receiver = client_.BindNewPipeAndPassReceiver();
++  last_config_ = EffectiveConfig();
++  params->initial_proxy_config = last_config_;
++  client_.set_disconnect_handler(
++      base::BindOnce(&StoragePartitionProxyService::RemoveContext,
++                     owner.weak_factory_.GetWeakPtr(), base::Unretained(this)));
++  // Keep Chrome's polling remote so inherited settings stay current even
++  // while a local override is active.
++}
++
++StoragePartitionProxyService::Context::~Context() = default;
++
++void StoragePartitionProxyService::Context::Update() {
++  auto config = EffectiveConfig();
++  if (!config) {
++    return;
++  }
++  if (!last_config_ || !last_config_->value().Equals(config->value()) ||
++      last_config_->traffic_annotation() != config->traffic_annotation()) {
++    last_config_ = config;
++    client_->OnProxyConfigUpdated(*config);
++  }
++}
++
++void StoragePartitionProxyService::Context::FlushForTesting() {
++  if (inherited_receiver_.is_bound()) {
++    inherited_receiver_.FlushForTesting();
++  }
++  client_.FlushForTesting();
++}
++
++void StoragePartitionProxyService::Context::OnProxyConfigUpdated(
++    const net::ProxyConfigWithAnnotation& config) {
++  inherited_config_ = config;
++  Update();
++}
++
++void StoragePartitionProxyService::Context::FlushProxyConfig(
++    FlushProxyConfigCallback callback) {
++  client_->FlushProxyConfig(std::move(callback));
++}
++
++void StoragePartitionProxyService::Context::OnPACScriptError(
++    int32_t line_number,
++    const std::string& details) {
++  if (!UsesInheritedConfig()) {
++    for (auto& observer : owner_->observers_) {
++      observer.OnPACScriptError(partition_config_, line_number, details);
++    }
++  } else if (inherited_error_client_.is_bound()) {
++    inherited_error_client_->OnPACScriptError(line_number, details);
++  }
++}
++
++void StoragePartitionProxyService::Context::
++    OnRequestMaybeFailedDueToProxySettings(int32_t net_error) {
++  if (!UsesInheritedConfig()) {
++    for (auto& observer : owner_->observers_) {
++      observer.OnRequestMaybeFailedDueToProxySettings(partition_config_,
++                                                      net_error);
++    }
++  } else if (inherited_error_client_.is_bound()) {
++    inherited_error_client_->OnRequestMaybeFailedDueToProxySettings(net_error);
++  }
++}
++
++bool StoragePartitionProxyService::Context::UsesInheritedConfig() const {
++  auto it = owner_->overrides_.find(partition_config_);
++  if (it == owner_->overrides_.end()) {
++    return true;
++  }
++  switch (owner_->GetSettingsControl()) {
++    case SettingsControl::kPolicy:
++      return true;
++    case SettingsControl::kExtensionOrCommandLine:
++      if (it->second.precedence ==
++          Precedence::kYieldToExtensionAndCommandLine) {
++        return true;
++      }
++      // Override rules from these sources are superseded by the override.
++      return HasInheritedDynamicRouting();
++    case SettingsControl::kNone:
++      // Override rules without a known source are kept as a precaution.
++      return HasInheritedDynamicRouting() ||
++             (inherited_config_ &&
++              !inherited_config_->value().proxy_override_rules().empty());
++  }
++}
++
++bool StoragePartitionProxyService::Context::HasInheritedDynamicRouting() const {
++  // Dynamic routing rules are only provisioned by enterprise policy.
++  if (!inherited_config_) {
++    return false;
++  }
++  const auto& routing = inherited_config_->value().dynamic_routing_config();
++  return !routing.routing_rules.empty() || routing.is_update_in_progress;
++}
++
++std::optional<net::ProxyConfigWithAnnotation>
++StoragePartitionProxyService::Context::EffectiveConfig() const {
++  if (!UsesInheritedConfig()) {
++    return owner_->overrides_.at(partition_config_).config;
++  }
++  if (inherited_config_ || !last_config_) {
++    return inherited_config_;
++  }
++  // The inherited configuration is still pending, but the network context has
++  // already received an override that must no longer apply. It cannot return
++  // to the pending state, so block requests until the inherited configuration
++  // arrives rather than use the stale override or connect directly.
++  net::ProxyConfig blocked;
++  blocked.proxy_rules().type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
++  blocked.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
++  return net::ProxyConfigWithAnnotation(blocked,
++                                        last_config_->traffic_annotation());
++}
++
++}  // namespace brave
+diff --git a/browser/net/storage_partition_proxy_context.h b/browser/net/storage_partition_proxy_context.h
+new file mode 100644
+index 000000000..9daefaccb
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_context.h
+@@ -0,0 +1,67 @@
++/* Copyright (c) 2026 The Brave Authors. All rights reserved.
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#ifndef BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_CONTEXT_H_
++#define BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_CONTEXT_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++
++#include "base/memory/raw_ref.h"
++#include "base/memory/ref_counted.h"
++#include "brave/browser/net/storage_partition_proxy_service.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/proxy_config_with_annotation.mojom.h"
++
++namespace brave {
++
++// Relays profile proxy updates and applies overrides for one NetworkContext.
++class StoragePartitionProxyService::Context
++    : public base::RefCounted<Context>,
++      public network::mojom::ProxyConfigClient,
++      public network::mojom::ProxyErrorClient {
++ public:
++  Context(StoragePartitionProxyService& owner,
++          content::StoragePartitionConfig partition_config,
++          network::mojom::NetworkContextParams* params);
++
++  void Update();
++  void FlushForTesting();
++
++  // network::mojom::ProxyConfigClient:
++  void OnProxyConfigUpdated(
++      const net::ProxyConfigWithAnnotation& config) override;
++  void FlushProxyConfig(FlushProxyConfigCallback callback) override;
++
++  // network::mojom::ProxyErrorClient:
++  void OnPACScriptError(int32_t line_number,
++                        const std::string& details) override;
++  void OnRequestMaybeFailedDueToProxySettings(int32_t net_error) override;
++
++ private:
++  friend class base::RefCounted<Context>;
++  ~Context() override;
++
++  bool UsesInheritedConfig() const;
++  bool HasInheritedDynamicRouting() const;
++  std::optional<net::ProxyConfigWithAnnotation> EffectiveConfig() const;
++
++  const raw_ref<StoragePartitionProxyService> owner_;
++  const content::StoragePartitionConfig partition_config_;
++  std::optional<net::ProxyConfigWithAnnotation> inherited_config_;
++  std::optional<net::ProxyConfigWithAnnotation> last_config_;
++  mojo::Receiver<network::mojom::ProxyConfigClient> inherited_receiver_{this};
++  mojo::Remote<network::mojom::ProxyConfigClient> client_;
++  mojo::Remote<network::mojom::ProxyErrorClient> inherited_error_client_;
++  mojo::Receiver<network::mojom::ProxyErrorClient> error_receiver_{this};
++};
++
++}  // namespace brave
++
++#endif  // BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_CONTEXT_H_
+diff --git a/browser/net/storage_partition_proxy_service.cc b/browser/net/storage_partition_proxy_service.cc
+new file mode 100644
+index 000000000..d3db398ed
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_service.cc
+@@ -0,0 +1,295 @@
++// Copyright (c) 2026 The Brave Authors. All rights reserved.
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "brave/browser/net/storage_partition_proxy_service.h"
++
++#include <map>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/values.h"
++#include "brave/browser/net/storage_partition_proxy_context.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#include "components/prefs/pref_service.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/browser/container_proxy.h"
++#include "brave/components/containers/core/browser/pref_names.h"
++#include "content/public/browser/browser_context.h"
++#endif
++
++namespace brave {
++
++namespace {
++
++constexpr const char* kProxyPrefs[] = {
++    proxy_config::prefs::kProxy,
++    proxy_config::prefs::kProxyOverrideRules,
++};
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++// Traffic annotation for fixed proxies configured by the user per container.
++constexpr net::NetworkTrafficAnnotationTag kUserProxyTrafficAnnotation =
++    net::DefineNetworkTrafficAnnotation("brave_container_user_proxy", R"(
++      semantics {
++        sender: "Brave Containers"
++        description:
++          "Creates a proxy configuration based on settings received from the "
++          "user."
++        trigger:
++          "On startup, or on any change of container proxy settings."
++        data:
++          "Proxy configurations."
++        destination: OTHER
++        destination_other:
++          "The proxy server specified in the configuration."
++      }
++      policy {
++        cookies_allowed: NO
++        setting:
++          "Users can configure a proxy for each container in Brave settings."
++        policy_exception_justification:
++          "Per-container proxy settings are configured explicitly by the user."
++      })");
++
++net::ProxyConfigWithAnnotation BlockedProxyConfig() {
++  net::ProxyConfig blocked;
++  blocked.proxy_rules().type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
++  blocked.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
++  return net::ProxyConfigWithAnnotation(blocked, kUserProxyTrafficAnnotation);
++}
++
++net::ProxyConfigWithAnnotation ContainerProxyConfig(const base::Value& value) {
++  if (value.is_string()) {
++    const std::string& uri = value.GetString();
++    // Empty strings in stored preferences are malformed: removal of an entry
++    // from the dictionary is what denotes inheriting the profile's proxy.
++    if (!uri.empty() && containers::IsValidContainerProxy(uri)) {
++      net::ProxyConfig config;
++      config.proxy_rules().ParseFromString(uri);
++      // Never fall back to direct or to additional proxies from stored text.
++      if (config.proxy_rules().type ==
++              net::ProxyConfig::ProxyRules::Type::PROXY_LIST &&
++          config.proxy_rules().single_proxies.size() == 1) {
++        config.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
++        return net::ProxyConfigWithAnnotation(config,
++                                              kUserProxyTrafficAnnotation);
++      }
++    }
++  }
++  return BlockedProxyConfig();
++}
++#endif
++
++}  // namespace
++
++StoragePartitionProxyService::StoragePartitionProxyService(
++    PrefService& prefs,
++    PrefService& local_state,
++    bool is_off_the_record)
++    : prefs_(prefs),
++      local_state_(local_state),
++      is_off_the_record_(is_off_the_record) {
++  const auto changed = base::BindRepeating(
++      &StoragePartitionProxyService::OnSettingsChanged, base::Unretained(this));
++  registrar_.Init(&prefs);
++  local_state_registrar_.Init(&local_state);
++  for (const char* name : kProxyPrefs) {
++    if (prefs.FindPreference(name)) {
++      registrar_.Add(name, changed);
++    }
++    if (local_state.FindPreference(name)) {
++      local_state_registrar_.Add(name, changed);
++    }
++  }
++}
++
++StoragePartitionProxyService::~StoragePartitionProxyService() = default;
++
++void StoragePartitionProxyService::Shutdown() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  weak_factory_.InvalidateWeakPtrs();
++  contexts_.clear();
++  overrides_.clear();
++  registrar_.RemoveAll();
++  local_state_registrar_.RemoveAll();
++}
++
++void StoragePartitionProxyService::AddObserver(Observer* observer) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  observers_.AddObserver(observer);
++}
++
++void StoragePartitionProxyService::RemoveObserver(Observer* observer) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  observers_.RemoveObserver(observer);
++}
++
++void StoragePartitionProxyService::SetProxyConfig(
++    const content::StoragePartitionConfig& partition_config,
++    const net::ProxyConfigWithAnnotation& config,
++    Precedence precedence) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  overrides_.insert_or_assign(ValidatedKey(partition_config),
++                              Override{config, precedence, false});
++  OnSettingsChanged();
++}
++
++void StoragePartitionProxyService::ClearProxyConfig(
++    const content::StoragePartitionConfig& partition_config) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (overrides_.erase(ValidatedKey(partition_config))) {
++    OnSettingsChanged();
++  }
++}
++
++std::optional<net::ProxyConfigWithAnnotation>
++StoragePartitionProxyService::GetProxyConfig(
++    const content::StoragePartitionConfig& partition_config) const {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  auto it = overrides_.find(ValidatedKey(partition_config));
++  return it == overrides_.end() ? std::nullopt
++                                : std::make_optional(it->second.config);
++}
++
++void StoragePartitionProxyService::ConfigureNetworkContextParams(
++    const content::StoragePartitionConfig& partition_config,
++    network::mojom::NetworkContextParams* params) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  contexts_.push_back(base::MakeRefCounted<Context>(
++      *this, ValidatedKey(partition_config), params));
++}
++
++content::StoragePartitionConfig StoragePartitionProxyService::ValidatedKey(
++    const content::StoragePartitionConfig& partition_config) const {
++  // StoragePartitionConfig::Create() forces in-memory storage for
++  // off-the-record contexts, so an on-disk config belongs to another profile.
++  CHECK(!is_off_the_record_ || partition_config.in_memory());
++  content::StoragePartitionConfig result = partition_config;
++  result.set_fallback_to_partition_domain_for_blob_urls(
++      content::StoragePartitionConfig::FallbackMode::kNone);
++  return result;
++}
++
++StoragePartitionProxyService::SettingsControl
++StoragePartitionProxyService::GetSettingsControl() const {
++  SettingsControl control = SettingsControl::kNone;
++  for (const PrefService* prefs : {&*prefs_, &*local_state_}) {
++    for (const char* name : kProxyPrefs) {
++      const auto* pref = prefs->FindPreference(name);
++      if (!pref) {
++        continue;
++      }
++      if (pref->IsManaged() || pref->IsManagedByCustodian()) {
++        return SettingsControl::kPolicy;
++      }
++      // Only the extension and command-line stores rank between policy and
++      // the user store.
++      if (!pref->IsUserModifiable()) {
++        control = SettingsControl::kExtensionOrCommandLine;
++      }
++    }
++  }
++  return control;
++}
++
++void StoragePartitionProxyService::OnSettingsChanged() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  for (const auto& context : contexts_) {
++    context->Update();
++  }
++}
++
++void StoragePartitionProxyService::FlushForTesting() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  // Flushing can dispatch disconnects and remove contexts from the service.
++  const auto contexts = contexts_;
++  for (const auto& context : contexts) {
++    context->FlushForTesting();
++  }
++}
++
++void StoragePartitionProxyService::RemoveContext(Context* context) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  std::erase_if(contexts_, [context](const auto& entry) {
++    return entry.get() == context;
++  });
++}
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++void StoragePartitionProxyService::InitializeContainerProxies(
++    content::BrowserContext* browser_context) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!prefs_->FindPreference(containers::prefs::kContainerProxies)) {
++    return;
++  }
++  // The registrar is owned by this service (and cleared in Shutdown()), so
++  // `browser_context` outlives the bound callback.
++  registrar_.Add(
++      containers::prefs::kContainerProxies,
++      base::BindRepeating(&StoragePartitionProxyService::SyncContainerProxies,
++                          base::Unretained(this),
++                          base::Unretained(browser_context)));
++  // Apply stored overrides synchronously, before any network context of the
++  // profile is configured and can issue requests (including restored tabs).
++  SyncContainerProxies(browser_context);
++}
++
++void StoragePartitionProxyService::SyncContainerProxies(
++    content::BrowserContext* browser_context) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  const base::DictValue& dict =
++      prefs_->GetDict(containers::prefs::kContainerProxies);
++
++  bool changed = std::erase_if(overrides_, [&](const auto& entry) {
++                   const auto& [key, value] = entry;
++                   return value.from_container_prefs &&
++                          !dict.contains(key.partition_name());
++                 }) > 0;
++
++  const bool in_memory = browser_context->IsOffTheRecord();
++  for (const auto& item : dict) {
++    if (item.first.empty()) {
++      continue;
++    }
++    auto key = ValidatedKey(content::StoragePartitionConfig::Create(
++        browser_context, containers::kContainersStoragePartitionDomain,
++        item.first, in_memory));
++    auto it = overrides_.find(key);
++    if (it != overrides_.end() && !it->second.from_container_prefs) {
++      // An explicit caller set an override for this partition; leave it alone.
++      continue;
++    }
++
++    Override value{ContainerProxyConfig(item.second),
++                   Precedence::kOverrideExtensionAndCommandLine,
++                   /*from_container_prefs=*/true};
++    if (it == overrides_.end()) {
++      overrides_.emplace(std::move(key), std::move(value));
++      changed = true;
++    } else if (it->second.precedence != value.precedence ||
++               !it->second.config.value().Equals(value.config.value()) ||
++               it->second.config.traffic_annotation() !=
++                   value.config.traffic_annotation()) {
++      it->second = std::move(value);
++      changed = true;
++    }
++  }
++
++  if (changed) {
++    OnSettingsChanged();
++  }
++}
++#endif  // BUILDFLAG(ENABLE_CONTAINERS)
++
++}  // namespace brave
+diff --git a/browser/net/storage_partition_proxy_service.h b/browser/net/storage_partition_proxy_service.h
+new file mode 100644
+index 000000000..590263c2a
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_service.h
+@@ -0,0 +1,149 @@
++// Copyright (c) 2026 The Brave Authors. All rights reserved.
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_H_
++#define BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/observer_list.h"
++#include "base/observer_list_types.h"
++#include "base/sequence_checker.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "services/network/public/mojom/network_context.mojom-forward.h"
++
++class PrefService;
++
++namespace content {
++class BrowserContext;
++}  // namespace content
++
++namespace brave {
++
++// Runtime-only proxy overrides for a profile's storage partitions. All methods
++// must run on the UI sequence. Off-the-record profiles have separate instances;
++// Tor profiles are excluded. Overrides never bypass managed proxy settings.
++// Off-the-record instances CHECK that partition configs are in-memory.
++class StoragePartitionProxyService : public KeyedService {
++ public:
++  // Whether proxy settings controlled by an extension or the command line take
++  // precedence over an override. Enterprise policy and supervised-user proxy
++  // settings, and policy dynamic routing rules, always take precedence.
++  enum class Precedence {
++    kOverrideExtensionAndCommandLine,
++    kYieldToExtensionAndCommandLine,
++  };
++
++  // Receives proxy errors for partitions whose override is in effect. Errors
++  // for partitions using the inherited profile configuration are reported to
++  // Chrome's proxy error handling instead. `partition_config` has no blob URL
++  // fallback mode.
++  class Observer : public base::CheckedObserver {
++   public:
++    virtual void OnPACScriptError(
++        const content::StoragePartitionConfig& partition_config,
++        int32_t line_number,
++        const std::string& details) {}
++    virtual void OnRequestMaybeFailedDueToProxySettings(
++        const content::StoragePartitionConfig& partition_config,
++        int32_t net_error) {}
++  };
++
++  StoragePartitionProxyService(PrefService& prefs,
++                               PrefService& local_state,
++                               bool is_off_the_record);
++  ~StoragePartitionProxyService() override;
++
++  void AddObserver(Observer* observer);
++  void RemoveObserver(Observer* observer);
++
++  // Overrides are keyed by partition domain, name, and in-memory flag. The blob
++  // URL fallback mode is ignored because partitions that differ only in it
++  // share their storage. Can be set before the partition exists. Updates
++  // affect subsequent requests, not active connections. Callers supply a parsed
++  // config and its annotation.
++  void SetProxyConfig(const content::StoragePartitionConfig& partition_config,
++                      const net::ProxyConfigWithAnnotation& config,
++                      Precedence precedence);
++  // Resumes inheriting the latest profile proxy configuration.
++  void ClearProxyConfig(
++      const content::StoragePartitionConfig& partition_config);
++  // Returns the requested override, even when managed settings take precedence.
++  std::optional<net::ProxyConfigWithAnnotation> GetProxyConfig(
++      const content::StoragePartitionConfig& partition_config) const;
++
++  // Called while configuring the network context of `partition_config`.
++  void ConfigureNetworkContextParams(
++      const content::StoragePartitionConfig& partition_config,
++      network::mojom::NetworkContextParams* params);
++  void FlushForTesting();
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  // Binds per-container proxy preferences to container storage partitions and
++  // applies them immediately. Must be called before any network context of
++  // `browser_context` is configured. Never called for Tor contexts.
++  void InitializeContainerProxies(content::BrowserContext* browser_context);
++#endif
++
++  // KeyedService:
++  void Shutdown() override;
++
++ private:
++  class Context;
++
++  struct Override {
++    net::ProxyConfigWithAnnotation config;
++    Precedence precedence;
++    bool from_container_prefs = false;
++  };
++
++  // Ordered from lowest to highest precedence.
++  enum class SettingsControl {
++    kNone,
++    kExtensionOrCommandLine,
++    kPolicy,
++  };
++
++  // CHECKs that `partition_config` can belong to this service's profile and
++  // returns it without a blob URL fallback mode.
++  content::StoragePartitionConfig ValidatedKey(
++      const content::StoragePartitionConfig& partition_config) const;
++
++  SettingsControl GetSettingsControl() const;
++  void OnSettingsChanged();
++  void RemoveContext(Context* context);
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  void SyncContainerProxies(content::BrowserContext* browser_context);
++#endif
++
++  const raw_ref<PrefService> prefs_;
++  const raw_ref<PrefService> local_state_;
++  const bool is_off_the_record_;
++
++  PrefChangeRegistrar registrar_;
++  PrefChangeRegistrar local_state_registrar_;
++  // Keys have no blob URL fallback mode.
++  std::map<content::StoragePartitionConfig, Override> overrides_;
++  std::vector<scoped_refptr<Context>> contexts_;
++  base::ObserverList<Observer> observers_;
++  SEQUENCE_CHECKER(sequence_checker_);
++
++  base::WeakPtrFactory<StoragePartitionProxyService> weak_factory_{this};
++};
++
++}  // namespace brave
++
++#endif  // BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_H_
+diff --git a/browser/net/storage_partition_proxy_service_factory.cc b/browser/net/storage_partition_proxy_service_factory.cc
+new file mode 100644
+index 000000000..3c3db52f0
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_service_factory.cc
+@@ -0,0 +1,60 @@
++/* Copyright (c) 2026 The Brave Authors. All rights reserved.
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#include "brave/browser/net/storage_partition_proxy_service_factory.h"
++
++#include <memory>
++
++#include "base/no_destructor.h"
++#include "brave/browser/net/storage_partition_proxy_service.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_selections.h"
++#include "content/public/browser/browser_context.h"
++
++namespace brave {
++
++// static
++StoragePartitionProxyServiceFactory*
++StoragePartitionProxyServiceFactory::GetInstance() {
++  static base::NoDestructor<StoragePartitionProxyServiceFactory> instance;
++  return instance.get();
++}
++
++// static
++StoragePartitionProxyService*
++StoragePartitionProxyServiceFactory::GetForProfile(Profile* profile) {
++  return static_cast<StoragePartitionProxyService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, true));
++}
++
++StoragePartitionProxyServiceFactory::StoragePartitionProxyServiceFactory()
++    : ProfileKeyedServiceFactory(
++          "StoragePartitionProxyService",
++          ProfileSelections::Builder()
++              .WithRegular(ProfileSelection::kOwnInstance)
++              .Build()) {}
++
++StoragePartitionProxyServiceFactory::~StoragePartitionProxyServiceFactory() =
++    default;
++
++std::unique_ptr<KeyedService>
++StoragePartitionProxyServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  // Never bypass Tor's proxy or apply regular profile settings to Tor.
++  if (context->IsTor()) {
++    return nullptr;
++  }
++  auto service = std::make_unique<StoragePartitionProxyService>(
++      *Profile::FromBrowserContext(context)->GetPrefs(),
++      *g_browser_process->local_state(), context->IsOffTheRecord());
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  service->InitializeContainerProxies(context);
++#endif
++  return service;
++}
++
++}  // namespace brave
+diff --git a/browser/net/storage_partition_proxy_service_factory.h b/browser/net/storage_partition_proxy_service_factory.h
+new file mode 100644
+index 000000000..efc8d0732
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_service_factory.h
+@@ -0,0 +1,42 @@
++// Copyright (c) 2026 The Brave Authors. All rights reserved.
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_FACTORY_H_
++#define BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_FACTORY_H_
++
++#include <memory>
++
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++class Profile;
++
++namespace base {
++template <typename T>
++class NoDestructor;
++}
++
++namespace brave {
++
++class StoragePartitionProxyService;
++
++class StoragePartitionProxyServiceFactory : public ProfileKeyedServiceFactory {
++ public:
++  static StoragePartitionProxyServiceFactory* GetInstance();
++  // Returns nullptr for Tor, guest, and system profiles.
++  static StoragePartitionProxyService* GetForProfile(Profile* profile);
++
++ private:
++  friend base::NoDestructor<StoragePartitionProxyServiceFactory>;
++
++  StoragePartitionProxyServiceFactory();
++  ~StoragePartitionProxyServiceFactory() override;
++
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++};
++
++}  // namespace brave
++
++#endif  // BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_FACTORY_H_
+diff --git a/browser/net/storage_partition_proxy_service_unittest.cc b/browser/net/storage_partition_proxy_service_unittest.cc
+new file mode 100644
+index 000000000..a6e0bdc77
+--- /dev/null
++++ b/browser/net/storage_partition_proxy_service_unittest.cc
+@@ -0,0 +1,793 @@
++// Copyright (c) 2026 The Brave Authors. All rights reserved.
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "brave/browser/net/storage_partition_proxy_service.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++#include "base/test/gtest_util.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/pref_service_factory.h"
++#include "components/prefs/testing_pref_store.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "components/sync_preferences/testing_pref_service_syncable.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "content/test/storage_partition_test_helpers.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "net/base/net_errors.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_info.h"
++#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/proxy_config_with_annotation.mojom.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace brave {
++namespace {
++
++constexpr auto kOverride =
++    StoragePartitionProxyService::Precedence::kOverrideExtensionAndCommandLine;
++constexpr auto kYield =
++    StoragePartitionProxyService::Precedence::kYieldToExtensionAndCommandLine;
++
++content::StoragePartitionConfig Partition(const char* name,
++                                          bool in_memory = false) {
++  return content::CreateStoragePartitionConfigForTesting(in_memory, "test",
++                                                         name);
++}
++
++net::ProxyConfigWithAnnotation ProxyConfig(const char* server,
++                                           const char* bypass = "") {
++  net::ProxyConfig config;
++  config.proxy_rules().ParseFromString(server);
++  config.proxy_rules().bypass_rules.ParseFromString(bypass);
++  return net::ProxyConfigWithAnnotation(config, TRAFFIC_ANNOTATION_FOR_TESTS);
++}
++
++class ProxyClient : public network::mojom::ProxyConfigClient {
++ public:
++  void Bind(network::mojom::NetworkContextParams* params) {
++    config = params->initial_proxy_config;
++    receiver.Bind(std::move(params->proxy_config_client_receiver));
++  }
++
++  void OnProxyConfigUpdated(
++      const net::ProxyConfigWithAnnotation& value) override {
++    config = value;
++    ++update_count;
++  }
++
++  void FlushProxyConfig(FlushProxyConfigCallback callback) override {
++    std::move(callback).Run();
++  }
++
++  std::string ProxyFor(const GURL& url = GURL("https://example.test/")) const {
++    CHECK(config);
++    net::ProxyInfo info;
++    config->value().proxy_rules().Apply(url, &info);
++    return info.ToPacString();
++  }
++
++  // Requests fail because no proxy is available and nothing bypasses it.
++  bool IsBlocked() const {
++    return config && ProxyFor().empty() &&
++           ProxyFor(GURL("http://localhost/")).empty();
++  }
++
++  int update_count = 0;
++  std::optional<net::ProxyConfigWithAnnotation> config;
++  mojo::Receiver<network::mojom::ProxyConfigClient> receiver{this};
++};
++
++class ErrorClient : public network::mojom::ProxyErrorClient {
++ public:
++  void OnPACScriptError(int32_t line_number,
++                        const std::string& details) override {
++    ++pac_errors;
++  }
++  void OnRequestMaybeFailedDueToProxySettings(int32_t net_error) override {
++    ++request_errors;
++  }
++
++  int pac_errors = 0;
++  int request_errors = 0;
++  mojo::Receiver<network::mojom::ProxyErrorClient> receiver{this};
++};
++
++class ErrorObserver : public StoragePartitionProxyService::Observer {
++ public:
++  void OnPACScriptError(const content::StoragePartitionConfig& partition_config,
++                        int32_t line_number,
++                        const std::string& details) override {
++    pac_errors.emplace_back(partition_config, line_number, details);
++  }
++  void OnRequestMaybeFailedDueToProxySettings(
++      const content::StoragePartitionConfig& partition_config,
++      int32_t net_error) override {
++    request_errors.emplace_back(partition_config, net_error);
++  }
++
++  std::vector<std::tuple<content::StoragePartitionConfig, int32_t, std::string>>
++      pac_errors;
++  std::vector<std::tuple<content::StoragePartitionConfig, int32_t>>
++      request_errors;
++};
++
++}  // namespace
++
++class StoragePartitionProxyServiceTest : public testing::Test {
++ protected:
++  StoragePartitionProxyServiceTest() {
++    prefs_.registry()->RegisterDictionaryPref(proxy_config::prefs::kProxy);
++    prefs_.registry()->RegisterListPref(
++        proxy_config::prefs::kProxyOverrideRules);
++    local_state_.registry()->RegisterDictionaryPref(
++        proxy_config::prefs::kProxy);
++    local_state_.registry()->RegisterListPref(
++        proxy_config::prefs::kProxyOverrideRules);
++    service_ = std::make_unique<StoragePartitionProxyService>(
++        prefs_, local_state_, /*is_off_the_record=*/false);
++  }
++
++  network::mojom::NetworkContextParamsPtr Params(
++      mojo::Remote<network::mojom::ProxyConfigClient>& upstream) {
++    auto params = network::mojom::NetworkContextParams::New();
++    params->initial_proxy_config = ProxyConfig("http://global.example:8080");
++    params->proxy_config_client_receiver =
++        upstream.BindNewPipeAndPassReceiver();
++    return params;
++  }
++
++  void SetProxy(const char* id, const char* server, const char* bypass = "") {
++    service_->SetProxyConfig(Partition(id), ProxyConfig(server, bypass),
++                             kOverride);
++  }
++
++  void Configure(const char* id,
++                 network::mojom::NetworkContextParams* params,
++                 bool in_memory = false) {
++    service_->ConfigureNetworkContextParams(Partition(id, in_memory), params);
++  }
++
++  // Creates a network context for `partition` that inherits the profile proxy.
++  void Connect(const content::StoragePartitionConfig& partition,
++               mojo::Remote<network::mojom::ProxyConfigClient>& upstream,
++               ProxyClient& client) {
++    auto params = Params(upstream);
++    service_->ConfigureNetworkContextParams(partition, params.get());
++    client.Bind(params.get());
++  }
++
++  base::test::TaskEnvironment environment_;
++  sync_preferences::TestingPrefServiceSyncable prefs_;
++  sync_preferences::TestingPrefServiceSyncable local_state_;
++  std::unique_ptr<StoragePartitionProxyService> service_;
++};
++
++TEST_F(StoragePartitionProxyServiceTest,
++       IsolatesOverridesAndRetainsInheritedUpdates) {
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_a, upstream_b;
++  auto params_a = Params(upstream_a);
++  auto params_b = Params(upstream_b);
++  Configure("a", params_a.get());
++  Configure("b", params_b.get());
++  ProxyClient a, b;
++  a.Bind(params_a.get());
++  b.Bind(params_b.get());
++  EXPECT_EQ(a.ProxyFor(), "PROXY global.example:8080");
++  SetProxy("a", "socks5://partition.example:1080", "*.bypass.test");
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "SOCKS5 partition.example:1080");
++  EXPECT_EQ(a.ProxyFor(GURL("http://www.bypass.test/")), "DIRECT");
++  EXPECT_EQ(b.ProxyFor(), "PROXY global.example:8080");
++
++  upstream_a->OnProxyConfigUpdated(ProxyConfig("http://new.example:8081"));
++  upstream_b->OnProxyConfigUpdated(ProxyConfig("http://new.example:8081"));
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "SOCKS5 partition.example:1080");
++  EXPECT_EQ(b.ProxyFor(), "PROXY new.example:8081");
++  service_->ClearProxyConfig(Partition("a"));
++  service_->FlushForTesting();
++  EXPECT_FALSE(service_->GetProxyConfig(Partition("a")));
++  EXPECT_EQ(a.ProxyFor(), "PROXY new.example:8081");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       MultiplePartitionsUseIndependentOverrides) {
++  const auto partition_a = Partition("a");
++  const auto partition_b = Partition("b");
++  SetProxy("a", "http://a.example:8080");
++  SetProxy("b", "socks5://b.example:1080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_a, upstream_b,
++      upstream_c, upstream_default;
++  ProxyClient a, b, c, default_client;
++  Connect(partition_a, upstream_a, a);
++  Connect(partition_b, upstream_b, b);
++  Connect(Partition("c"), upstream_c, c);
++  Connect(content::CreateStoragePartitionConfigForTesting(), upstream_default,
++          default_client);
++  EXPECT_EQ(a.ProxyFor(), "PROXY a.example:8080");
++  EXPECT_EQ(b.ProxyFor(), "SOCKS5 b.example:1080");
++  EXPECT_EQ(c.ProxyFor(), "PROXY global.example:8080");
++  EXPECT_EQ(default_client.ProxyFor(), "PROXY global.example:8080");
++
++  // Changing one override leaves the other partitions untouched.
++  SetProxy("a", "https://a2.example:443");
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "HTTPS a2.example:443");
++  EXPECT_EQ(b.ProxyFor(), "SOCKS5 b.example:1080");
++  EXPECT_EQ(a.update_count, 1);
++  EXPECT_EQ(b.update_count, 0);
++  EXPECT_EQ(c.update_count, 0);
++  EXPECT_EQ(default_client.update_count, 0);
++
++  // Profile updates only reach inheriting partitions.
++  for (auto* upstream :
++       {&upstream_a, &upstream_b, &upstream_c, &upstream_default}) {
++    (*upstream)->OnProxyConfigUpdated(ProxyConfig("http://new.example:8081"));
++  }
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "HTTPS a2.example:443");
++  EXPECT_EQ(b.ProxyFor(), "SOCKS5 b.example:1080");
++  EXPECT_EQ(c.ProxyFor(), "PROXY new.example:8081");
++  EXPECT_EQ(default_client.ProxyFor(), "PROXY new.example:8081");
++
++  // Clearing one override only affects that partition.
++  service_->ClearProxyConfig(partition_b);
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "HTTPS a2.example:443");
++  EXPECT_EQ(b.ProxyFor(), "PROXY new.example:8081");
++  EXPECT_TRUE(service_->GetProxyConfig(partition_a));
++  EXPECT_FALSE(service_->GetProxyConfig(partition_b));
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       PolicyAppliesToEveryOverriddenPartition) {
++  SetProxy("a", "http://a.example:8080");
++  SetProxy("b", "http://b.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_a, upstream_b;
++  ProxyClient a, b;
++  Connect(Partition("a"), upstream_a, a);
++  Connect(Partition("b"), upstream_b, b);
++
++  prefs_.SetManagedPref(proxy_config::prefs::kProxy, base::DictValue());
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "PROXY global.example:8080");
++  EXPECT_EQ(b.ProxyFor(), "PROXY global.example:8080");
++
++  prefs_.RemoveManagedPref(proxy_config::prefs::kProxy);
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "PROXY a.example:8080");
++  EXPECT_EQ(b.ProxyFor(), "PROXY b.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       KeyedByPartitionDomainNameAndStorageType) {
++  const auto domain_a = content::CreateStoragePartitionConfigForTesting(
++      /*in_memory=*/false, "domain-a", "same");
++  const auto domain_b = content::CreateStoragePartitionConfigForTesting(
++      /*in_memory=*/false, "domain-b", "same");
++  const auto in_memory = content::CreateStoragePartitionConfigForTesting(
++      /*in_memory=*/true, "domain-a", "same");
++  const auto unnamed = content::CreateStoragePartitionConfigForTesting(
++      /*in_memory=*/false, "domain-a", "");
++  service_->SetProxyConfig(domain_a, ProxyConfig("http://a.example:8080"),
++                           kOverride);
++  service_->SetProxyConfig(domain_b, ProxyConfig("http://b.example:8080"),
++                           kOverride);
++  service_->SetProxyConfig(in_memory, ProxyConfig("http://memory.example:8080"),
++                           kOverride);
++  service_->SetProxyConfig(unnamed, ProxyConfig("http://unnamed.example:8080"),
++                           kOverride);
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_a, upstream_b,
++      upstream_memory, upstream_unnamed;
++  ProxyClient a, b, memory, unnamed_client;
++  Connect(domain_a, upstream_a, a);
++  Connect(domain_b, upstream_b, b);
++  Connect(in_memory, upstream_memory, memory);
++  Connect(unnamed, upstream_unnamed, unnamed_client);
++  EXPECT_EQ(a.ProxyFor(), "PROXY a.example:8080");
++  EXPECT_EQ(b.ProxyFor(), "PROXY b.example:8080");
++  EXPECT_EQ(memory.ProxyFor(), "PROXY memory.example:8080");
++  EXPECT_EQ(unnamed_client.ProxyFor(), "PROXY unnamed.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest, BlobUrlFallbackModeIsIgnored) {
++  auto with_fallback = Partition("a");
++  with_fallback.set_fallback_to_partition_domain_for_blob_urls(
++      content::StoragePartitionConfig::FallbackMode::kFallbackPartitionOnDisk);
++  SetProxy("a", "http://partition.example:8080");
++  EXPECT_TRUE(service_->GetProxyConfig(with_fallback));
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream, fallback_upstream;
++  ProxyClient client, fallback_client;
++  Connect(Partition("a"), upstream, client);
++  Connect(with_fallback, fallback_upstream, fallback_client);
++  EXPECT_EQ(client.ProxyFor(), "PROXY partition.example:8080");
++  EXPECT_EQ(fallback_client.ProxyFor(), "PROXY partition.example:8080");
++
++  service_->ClearProxyConfig(with_fallback);
++  service_->FlushForTesting();
++  EXPECT_FALSE(service_->GetProxyConfig(Partition("a")));
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++  EXPECT_EQ(fallback_client.ProxyFor(), "PROXY global.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest, ExplicitDirectAndRecreatedContexts) {
++  service_->SetProxyConfig(Partition("a"),
++                           net::ProxyConfigWithAnnotation::CreateDirect(),
++                           kOverride);
++  for (int i = 0; i < 2; ++i) {
++    mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++    auto params = Params(upstream);
++    Configure("a", params.get());
++    ProxyClient client;
++    client.Bind(params.get());
++    EXPECT_EQ(client.ProxyFor(), "DIRECT");
++    // Drop the network-side pipe, as happens during a network-service crash.
++    client.receiver.reset();
++    service_->FlushForTesting();
++  }
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       ManagedProxyTakesPrecedenceAndCanBeRemoved) {
++  SetProxy("a", "http://partition.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  EXPECT_EQ(client.ProxyFor(), "PROXY partition.example:8080");
++  prefs_.SetManagedPref(proxy_config::prefs::kProxy, base::DictValue());
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++  EXPECT_TRUE(service_->GetProxyConfig(Partition("a")));
++  prefs_.RemoveManagedPref(proxy_config::prefs::kProxy);
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY partition.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest, ManagedOverrideRulesTakePrecedence) {
++  SetProxy("a", "http://partition.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  prefs_.SetManagedPref(proxy_config::prefs::kProxyOverrideRules,
++                        base::ListValue());
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++  prefs_.RemoveManagedPref(proxy_config::prefs::kProxyOverrideRules);
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY partition.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest, LocalStatePolicyTakesPrecedence) {
++  sync_preferences::TestingPrefServiceSyncable local_state;
++  local_state.registry()->RegisterDictionaryPref(proxy_config::prefs::kProxy);
++  StoragePartitionProxyService service(prefs_, local_state,
++                                       /*is_off_the_record=*/false);
++  service.SetProxyConfig(
++      Partition("a"), ProxyConfig("http://partition.example:8080"), kOverride);
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  service.ConfigureNetworkContextParams(Partition("a"), params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  local_state.SetManagedPref(proxy_config::prefs::kProxy, base::DictValue());
++  service.FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++  local_state.RemoveManagedPref(proxy_config::prefs::kProxy);
++  service.FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY partition.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       InheritedDynamicRoutingTakesPrecedence) {
++  SetProxy("a", "http://partition.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  net::ProxyConfig inherited;
++  inherited.proxy_rules().ParseFromString("http://managed.example:8080");
++  net::ProxyConfig::DynamicRoutingConfig routing;
++  routing.is_update_in_progress = true;
++  inherited.set_dynamic_routing_config(std::move(routing));
++  params->initial_proxy_config =
++      net::ProxyConfigWithAnnotation(inherited, TRAFFIC_ANNOTATION_FOR_TESTS);
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  EXPECT_EQ(client.ProxyFor(), "PROXY managed.example:8080");
++  upstream->OnProxyConfigUpdated(ProxyConfig("http://global.example:8080"));
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY partition.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       InMemoryAndDiskPartitionsStaySeparate) {
++  SetProxy("a", "http://disk.example:8080");
++  service_->SetProxyConfig(Partition("a", true),
++                           ProxyConfig("http://memory.example:8080"),
++                           kOverride);
++  mojo::Remote<network::mojom::ProxyConfigClient> disk_upstream,
++      memory_upstream;
++  auto disk_params = Params(disk_upstream);
++  auto memory_params = Params(memory_upstream);
++  Configure("a", disk_params.get());
++  Configure("a", memory_params.get(), true);
++  ProxyClient disk, memory;
++  disk.Bind(disk_params.get());
++  memory.Bind(memory_params.get());
++  EXPECT_EQ(disk.ProxyFor(), "PROXY disk.example:8080");
++  EXPECT_EQ(memory.ProxyFor(), "PROXY memory.example:8080");
++  service_->ClearProxyConfig(Partition("a", true));
++  service_->FlushForTesting();
++  EXPECT_EQ(disk.ProxyFor(), "PROXY disk.example:8080");
++  EXPECT_EQ(memory.ProxyFor(), "PROXY global.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       DefaultPartitionSupportsRuntimeOverrides) {
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  service_->ConfigureNetworkContextParams(
++      content::CreateStoragePartitionConfigForTesting(), params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  service_->SetProxyConfig(content::CreateStoragePartitionConfigForTesting(),
++                           ProxyConfig("https://default.example:443"),
++                           kOverride);
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "HTTPS default.example:443");
++  service_->ClearProxyConfig(content::CreateStoragePartitionConfigForTesting());
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       InheritWaitsForPendingInitialConfiguration) {
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  params->initial_proxy_config.reset();
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  EXPECT_FALSE(client.config);
++  upstream->OnProxyConfigUpdated(ProxyConfig("http://global.example:8080"));
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       MultipleContextsForSamePartitionUpdate) {
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_a, upstream_b;
++  auto params_a = Params(upstream_a);
++  auto params_b = Params(upstream_b);
++  Configure("a", params_a.get());
++  Configure("a", params_b.get());
++  ProxyClient a, b;
++  a.Bind(params_a.get());
++  b.Bind(params_b.get());
++  SetProxy("a", "http://partition.example:8080");
++  service_->FlushForTesting();
++  EXPECT_EQ(a.ProxyFor(), "PROXY partition.example:8080");
++  EXPECT_EQ(b.ProxyFor(), "PROXY partition.example:8080");
++  SetProxy("a", "http://partition.example:8080");
++  service_->ClearProxyConfig(Partition("missing"));
++  service_->FlushForTesting();
++  EXPECT_EQ(a.update_count, 1);
++  EXPECT_EQ(b.update_count, 1);
++}
++
++TEST_F(StoragePartitionProxyServiceTest, ConfigurationIsNotPersisted) {
++  SetProxy("a", "http://partition.example:8080");
++  service_->Shutdown();
++  EXPECT_FALSE(service_->GetProxyConfig(Partition("a")));
++  service_ = std::make_unique<StoragePartitionProxyService>(
++      prefs_, local_state_, /*is_off_the_record=*/false);
++  EXPECT_FALSE(service_->GetProxyConfig(Partition("a")));
++}
++
++TEST_F(StoragePartitionProxyServiceTest, SupportsPACConfiguration) {
++  net::ProxyConfig config;
++  config.set_pac_url(GURL("https://proxy.example/proxy.pac"));
++  config.set_pac_mandatory(true);
++  service_->SetProxyConfig(
++      Partition("a"),
++      net::ProxyConfigWithAnnotation(config, TRAFFIC_ANNOTATION_FOR_TESTS),
++      kOverride);
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  ASSERT_TRUE(client.config);
++  EXPECT_TRUE(client.config->value().Equals(config));
++}
++
++TEST_F(StoragePartitionProxyServiceTest, ForwardsFlushAcknowledgements) {
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  base::test::TestFuture<void> flushed;
++  upstream->FlushProxyConfig(flushed.GetCallback());
++  EXPECT_TRUE(flushed.Wait());
++}
++
++TEST_F(StoragePartitionProxyServiceTest, UpdatesTrafficAnnotation) {
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  SetProxy("a", "http://partition.example:8080");
++  service_->FlushForTesting();
++  const auto annotation =
++      net::ProxyConfigWithAnnotation::CreateDirect().traffic_annotation();
++  service_->SetProxyConfig(
++      Partition("a"),
++      net::ProxyConfigWithAnnotation(
++          ProxyConfig("http://partition.example:8080").value(), annotation),
++      kOverride);
++  service_->FlushForTesting();
++  ASSERT_TRUE(client.config);
++  EXPECT_EQ(client.config->traffic_annotation(), annotation);
++  EXPECT_EQ(client.update_count, 2);
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       ClearWhileInheritedConfigPendingBlocksUntilInheritedArrives) {
++  SetProxy("a", "http://partition.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  params->initial_proxy_config.reset();
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  EXPECT_EQ(client.ProxyFor(), "PROXY partition.example:8080");
++
++  service_->ClearProxyConfig(Partition("a"));
++  service_->FlushForTesting();
++  EXPECT_TRUE(client.IsBlocked());
++
++  upstream->OnProxyConfigUpdated(ProxyConfig("http://global.example:8080"));
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       PolicyWhileInheritedConfigPendingBlocksUntilInheritedArrives) {
++  SetProxy("a", "http://partition.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  params->initial_proxy_config.reset();
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++
++  prefs_.SetManagedPref(proxy_config::prefs::kProxy, base::DictValue());
++  service_->FlushForTesting();
++  EXPECT_TRUE(client.IsBlocked());
++
++  upstream->OnProxyConfigUpdated(ProxyConfig("http://managed.example:8080"));
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY managed.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest, SupervisedUserProxyTakesPrecedence) {
++  SetProxy("a", "http://partition.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  prefs_.SetSupervisedUserPref(proxy_config::prefs::kProxy, base::DictValue());
++  service_->FlushForTesting();
++  EXPECT_EQ(client.ProxyFor(), "PROXY global.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       ExtensionProxyPrecedenceIsConfigurable) {
++  service_->SetProxyConfig(Partition("override"),
++                           ProxyConfig("http://override.example:8080"),
++                           kOverride);
++  service_->SetProxyConfig(Partition("yield"),
++                           ProxyConfig("http://yield.example:8080"), kYield);
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_o, upstream_y;
++  auto params_o = Params(upstream_o);
++  auto params_y = Params(upstream_y);
++  Configure("override", params_o.get());
++  Configure("yield", params_y.get());
++  ProxyClient override_client, yield_client;
++  override_client.Bind(params_o.get());
++  yield_client.Bind(params_y.get());
++  EXPECT_EQ(yield_client.ProxyFor(), "PROXY yield.example:8080");
++
++  prefs_.SetExtensionPref(proxy_config::prefs::kProxy, base::DictValue());
++  service_->FlushForTesting();
++  EXPECT_EQ(override_client.ProxyFor(), "PROXY override.example:8080");
++  EXPECT_EQ(yield_client.ProxyFor(), "PROXY global.example:8080");
++
++  prefs_.RemoveExtensionPref(proxy_config::prefs::kProxy);
++  service_->FlushForTesting();
++  EXPECT_EQ(override_client.ProxyFor(), "PROXY override.example:8080");
++  EXPECT_EQ(yield_client.ProxyFor(), "PROXY yield.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       CommandLineProxyPrecedenceIsConfigurable) {
++  auto command_line_store = base::MakeRefCounted<TestingPrefStore>();
++  PrefServiceFactory factory;
++  factory.set_user_prefs(base::MakeRefCounted<TestingPrefStore>());
++  factory.set_command_line_prefs(command_line_store);
++  auto registry = base::MakeRefCounted<PrefRegistrySimple>();
++  registry->RegisterDictionaryPref(proxy_config::prefs::kProxy);
++  std::unique_ptr<PrefService> prefs = factory.Create(registry);
++  StoragePartitionProxyService service(*prefs, local_state_,
++                                       /*is_off_the_record=*/false);
++  service.SetProxyConfig(Partition("override"),
++                         ProxyConfig("http://override.example:8080"),
++                         kOverride);
++  service.SetProxyConfig(Partition("yield"),
++                         ProxyConfig("http://yield.example:8080"), kYield);
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_o, upstream_y;
++  auto params_o = Params(upstream_o);
++  auto params_y = Params(upstream_y);
++  service.ConfigureNetworkContextParams(Partition("override"), params_o.get());
++  service.ConfigureNetworkContextParams(Partition("yield"), params_y.get());
++  ProxyClient override_client, yield_client;
++  override_client.Bind(params_o.get());
++  yield_client.Bind(params_y.get());
++
++  command_line_store->SetValue(proxy_config::prefs::kProxy,
++                               base::Value(base::DictValue()), 0);
++  service.FlushForTesting();
++  EXPECT_EQ(override_client.ProxyFor(), "PROXY override.example:8080");
++  EXPECT_EQ(yield_client.ProxyFor(), "PROXY global.example:8080");
++  service.Shutdown();
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       ExtensionOverrideRulesPrecedenceIsConfigurable) {
++  service_->SetProxyConfig(Partition("override"),
++                           ProxyConfig("http://override.example:8080"),
++                           kOverride);
++  service_->SetProxyConfig(Partition("yield"),
++                           ProxyConfig("http://yield.example:8080"), kYield);
++  net::ProxyConfig inherited;
++  inherited.proxy_rules().ParseFromString("http://global.example:8080");
++  inherited.set_proxy_override_rules({net::ProxyConfig::ProxyOverrideRule()});
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream_o, upstream_y;
++  auto params_o = Params(upstream_o);
++  auto params_y = Params(upstream_y);
++  params_o->initial_proxy_config =
++      net::ProxyConfigWithAnnotation(inherited, TRAFFIC_ANNOTATION_FOR_TESTS);
++  params_y->initial_proxy_config = params_o->initial_proxy_config;
++  Configure("override", params_o.get());
++  Configure("yield", params_y.get());
++  ProxyClient override_client, yield_client;
++  override_client.Bind(params_o.get());
++  yield_client.Bind(params_y.get());
++  // Override rules from an unknown source are kept.
++  EXPECT_EQ(override_client.ProxyFor(), "PROXY global.example:8080");
++  EXPECT_EQ(yield_client.ProxyFor(), "PROXY global.example:8080");
++
++  prefs_.SetExtensionPref(proxy_config::prefs::kProxyOverrideRules,
++                          base::ListValue());
++  service_->FlushForTesting();
++  EXPECT_EQ(override_client.ProxyFor(), "PROXY override.example:8080");
++  EXPECT_EQ(yield_client.ProxyFor(), "PROXY global.example:8080");
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       ObserverReceivesErrorsOnlyForActiveOverrides) {
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  ErrorClient inherited_errors;
++  params->proxy_error_client =
++      inherited_errors.receiver.BindNewPipeAndPassRemote();
++  Configure("a", params.get());
++  ProxyClient client;
++  client.Bind(params.get());
++  mojo::Remote<network::mojom::ProxyErrorClient> network_errors(
++      std::move(params->proxy_error_client));
++  ErrorObserver observer;
++  service_->AddObserver(&observer);
++
++  network_errors->OnPACScriptError(1, "inherited");
++  network_errors->OnRequestMaybeFailedDueToProxySettings(
++      net::ERR_PROXY_CONNECTION_FAILED);
++  network_errors.FlushForTesting();
++  inherited_errors.receiver.FlushForTesting();
++  EXPECT_EQ(inherited_errors.pac_errors, 1);
++  EXPECT_EQ(inherited_errors.request_errors, 1);
++  EXPECT_TRUE(observer.pac_errors.empty());
++  EXPECT_TRUE(observer.request_errors.empty());
++
++  SetProxy("a", "http://partition.example:8080");
++  service_->FlushForTesting();
++  network_errors->OnPACScriptError(2, "override");
++  network_errors->OnRequestMaybeFailedDueToProxySettings(
++      net::ERR_TUNNEL_CONNECTION_FAILED);
++  network_errors.FlushForTesting();
++  inherited_errors.receiver.FlushForTesting();
++  EXPECT_EQ(inherited_errors.pac_errors, 1);
++  EXPECT_EQ(inherited_errors.request_errors, 1);
++  ASSERT_EQ(observer.pac_errors.size(), 1u);
++  EXPECT_EQ(observer.pac_errors[0],
++            std::make_tuple(Partition("a"), 2, std::string("override")));
++  ASSERT_EQ(observer.request_errors.size(), 1u);
++  EXPECT_EQ(observer.request_errors[0],
++            std::make_tuple(Partition("a"),
++                            int32_t{net::ERR_TUNNEL_CONNECTION_FAILED}));
++  service_->RemoveObserver(&observer);
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       ObserverReceivesErrorsWithoutInheritedErrorClient) {
++  SetProxy("a", "http://partition.example:8080");
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  Configure("a", params.get(), /*in_memory=*/true);
++  ProxyClient client;
++  client.Bind(params.get());
++  ASSERT_TRUE(params->proxy_error_client);
++  mojo::Remote<network::mojom::ProxyErrorClient> network_errors(
++      std::move(params->proxy_error_client));
++  ErrorObserver observer;
++  service_->AddObserver(&observer);
++
++  // The in-memory partition has no override, so there is nowhere to report.
++  network_errors->OnRequestMaybeFailedDueToProxySettings(
++      net::ERR_PROXY_CONNECTION_FAILED);
++  network_errors.FlushForTesting();
++  EXPECT_TRUE(observer.request_errors.empty());
++
++  service_->SetProxyConfig(Partition("a", true),
++                           ProxyConfig("http://memory.example:8080"),
++                           kOverride);
++  service_->FlushForTesting();
++  network_errors->OnRequestMaybeFailedDueToProxySettings(
++      net::ERR_PROXY_CONNECTION_FAILED);
++  network_errors.FlushForTesting();
++  ASSERT_EQ(observer.request_errors.size(), 1u);
++  EXPECT_EQ(observer.request_errors[0],
++            std::make_tuple(Partition("a", true),
++                            int32_t{net::ERR_PROXY_CONNECTION_FAILED}));
++  service_->RemoveObserver(&observer);
++}
++
++TEST_F(StoragePartitionProxyServiceTest,
++       OffTheRecordServiceRejectsOnDiskPartitions) {
++  StoragePartitionProxyService service(prefs_, local_state_,
++                                       /*is_off_the_record=*/true);
++  service.SetProxyConfig(Partition("a", /*in_memory=*/true),
++                         ProxyConfig("http://a.example:8080"), kOverride);
++  EXPECT_TRUE(service.GetProxyConfig(Partition("a", /*in_memory=*/true)));
++  mojo::Remote<network::mojom::ProxyConfigClient> upstream;
++  auto params = Params(upstream);
++  EXPECT_CHECK_DEATH(service.SetProxyConfig(
++      Partition("a"), ProxyConfig("http://a.example:8080"), kOverride));
++  EXPECT_CHECK_DEATH(service.ClearProxyConfig(Partition("a")));
++  EXPECT_CHECK_DEATH(service.GetProxyConfig(Partition("a")));
++  EXPECT_CHECK_DEATH(
++      service.ConfigureNetworkContextParams(Partition("a"), params.get()));
++  service.Shutdown();
++}
++
++}  // namespace brave
+diff --git a/components/containers/core/browser/container_proxy.cc b/components/containers/core/browser/container_proxy.cc
+new file mode 100644
+index 000000000..8549478c0
+--- /dev/null
++++ b/components/containers/core/browser/container_proxy.cc
+@@ -0,0 +1,60 @@
++// Copyright (c) 2026 The Brave Authors. All rights reserved.
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "brave/components/containers/core/browser/container_proxy.h"
++
++#include <cstdint>
++#include <string>
++
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "net/base/proxy_server.h"
++#include "net/base/proxy_string_util.h"
++#include "third_party/re2/src/re2/re2.h"
++
++namespace containers {
++
++bool IsValidContainerProxy(std::string_view proxy) {
++  // An empty value means inherit the profile's proxy.
++  if (proxy.empty()) {
++    return true;
++  }
++
++  // Strict single-proxy grammar: lowercase scheme, a single host (a bracketed
++  // IPv6 literal or a non-bracketed hostname/IPv4 without brackets or colons),
++  // and an explicit numeric port. Whitespace, control characters, credentials
++  // (`@`), path/query/fragment delimiters (`/`, `\`, `?`, `#`), and proxy-list
++  // or fallback separators (`;`, `,`, `=`) are rejected up front. Host syntax
++  // (IPv6 validity, IDN/hostname canonicalization) is left to ProxyServer.
++  static const base::NoDestructor<re2::RE2> kProxyPattern(
++      R"((?:socks5|http|https)://(?:\[[0-9A-Fa-f:.]+\]|[a-zA-Z0-9._\x{80}-\x{FFFF}-]+):([0-9]{1,5}))");
++
++  std::string_view port_str;
++  if (!re2::RE2::FullMatch(proxy, *kProxyPattern, &port_str)) {
++    return false;
++  }
++
++  uint32_t port = 0;
++  if (!base::StringToUint(port_str, &port) || port < 1 || port > 65535) {
++    return false;
++  }
++
++  // ProxyUriToProxyServer accepts optional/default ports, port 0, and trims
++  // whitespace; the grammar and explicit port checks above rule those out.
++  // Default scheme ports (e.g. http :80, https :443) are valid when explicit.
++  const net::ProxyServer server =
++      net::ProxyUriToProxyServer(proxy, net::ProxyServer::SCHEME_INVALID);
++  if (!server.is_valid() || server.GetPort() != static_cast<uint16_t>(port)) {
++    return false;
++  }
++
++  // Reject reserved proxy-rule tokens after host canonicalization.
++  const std::string& canonical_host = server.host_port_pair().host();
++  return !base::EqualsCaseInsensitiveASCII(canonical_host, "direct") &&
++         !base::EqualsCaseInsensitiveASCII(canonical_host, "bypass");
++}
++
++}  // namespace containers
+diff --git a/components/containers/core/browser/container_proxy.h b/components/containers/core/browser/container_proxy.h
+new file mode 100644
+index 000000000..dc4191042
+--- /dev/null
++++ b/components/containers/core/browser/container_proxy.h
+@@ -0,0 +1,21 @@
++// Copyright (c) 2026 The Brave Authors. All rights reserved.
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef BRAVE_COMPONENTS_CONTAINERS_CORE_BROWSER_CONTAINER_PROXY_H_
++#define BRAVE_COMPONENTS_CONTAINERS_CORE_BROWSER_CONTAINER_PROXY_H_
++
++#include <string_view>
++
++namespace containers {
++
++// Returns true when `proxy` is empty (inherit the profile proxy) or a single
++// fixed proxy URI of the form socks5://host:port, http://host:port, or
++// https://host:port with a lowercase scheme and an explicit port in 1..65535
++// and no credentials, path, query, fragment, or fallback/direct/bypass entries.
++bool IsValidContainerProxy(std::string_view proxy);
++
++}  // namespace containers
++
++#endif  // BRAVE_COMPONENTS_CONTAINERS_CORE_BROWSER_CONTAINER_PROXY_H_

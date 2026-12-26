@@ -1,0 +1,163 @@
+"""Loopback-only SOCKS5 marker proxy, HTTP canary origin, and dead proxy fixtures."""
+
+import contextlib
+import html
+import http.server
+import socket
+import socketserver
+import struct
+import threading
+from collections.abc import Iterator
+
+_TIMEOUT_S = 10.0
+_ALLOWED_HOSTS = ("127.0.0.1", "localhost")
+
+def _recv_exact(conn: socket.socket, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = conn.recv(size - len(buf))
+        if not chunk:
+            raise EOFError("peer closed connection")
+        buf.extend(chunk)
+    return bytes(buf)
+
+def _http_response(status: str, body: bytes) -> bytes:
+    head = (f"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\nCache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n")
+    return head.encode("ascii") + body
+
+class _Socks5Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    block_on_close = False
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, marker: str, target_port: int) -> None:
+        self.marker, self.target_port = marker, target_port
+        super().__init__(("127.0.0.1", 0), _Socks5Handler)
+
+    def handle_error(self, *args: object) -> None:
+        pass
+
+class _Socks5Handler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        conn: socket.socket = self.request
+        server: _Socks5Server = self.server
+        conn.settimeout(_TIMEOUT_S)
+        try:
+            ver, nmethods = _recv_exact(conn, 2)
+            methods = _recv_exact(conn, nmethods)
+            if ver != 5:
+                return
+            if 0 not in methods:
+                conn.sendall(b"\x05\xff")
+                return
+            conn.sendall(b"\x05\x00")
+            ver, cmd, _rsv, atyp = _recv_exact(conn, 4)
+            if atyp == 1:
+                host = socket.inet_ntop(socket.AF_INET, _recv_exact(conn, 4))
+            elif atyp == 3:
+                host = _recv_exact(conn, _recv_exact(conn, 1)[0]).decode("utf-8", "replace")
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, _recv_exact(conn, 16))
+            else:
+                conn.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            port = struct.unpack("!H", _recv_exact(conn, 2))[0]
+            if ver != 5 or cmd != 1:
+                conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            if host.lower() not in _ALLOWED_HOSTS or port != server.target_port:
+                conn.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            header = bytearray()
+            while b"\r\n\r\n" not in header:
+                chunk = conn.recv(4096)
+                if not chunk or len(header) + len(chunk) > 65536:
+                    return
+                header.extend(chunk)
+            parts = bytes(header).split(b"\r\n", 1)[0].split(b" ")
+            if len(parts) != 3 or parts[0] != b"GET" or not parts[2].startswith(b"HTTP/"):
+                return
+            marker = html.escape(server.marker)
+            body = ("<!doctype html><html><head><meta charset='utf-8'>"
+                    f"<title>{marker}</title></head>"
+                    f"<body><div id='smoke-marker'>{marker}</div></body></html>").encode()
+            conn.sendall(_http_response("200 OK", body))
+        except (OSError, EOFError):
+            pass
+
+class _Canary:
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.url = f"http://127.0.0.1:{port}/probe"
+        self._hits = 0
+        self._lock = threading.Lock()
+
+    @property
+    def hits(self) -> int:
+        return self._hits
+
+class _OriginServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+    request_queue_size = 64
+    canary: _Canary
+
+    def handle_error(self, *args: object) -> None:
+        pass
+
+class _OriginHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        self.close_connection = True
+        if self.path.split("?", 1)[0] == "/probe":
+            canary: _Canary = self.server.canary
+            with canary._lock:
+                canary._hits += 1
+            status, body = "200 OK", b"DIRECT"
+        else:
+            status, body = "404 Not Found", b""
+        try:
+            self.wfile.write(_http_response(status, body))
+        except OSError:
+            pass
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+@contextlib.contextmanager
+def _serve(server: socketserver.BaseServer) -> Iterator[None]:
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+@contextlib.contextmanager
+def proxy(marker: str, target_port: int) -> Iterator[str]:
+    server = _Socks5Server(marker, target_port)
+    with _serve(server):
+        yield f"socks5://127.0.0.1:{server.server_address[1]}"
+
+@contextlib.contextmanager
+def origin() -> Iterator[_Canary]:
+    server = _OriginServer(("127.0.0.1", 0), _OriginHandler)
+    server.canary = _Canary(server.server_address[1])
+    with _serve(server):
+        yield server.canary
+
+@contextlib.contextmanager
+def dead_proxy() -> Iterator[str]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        yield f"socks5://127.0.0.1:{sock.getsockname()[1]}"
+    finally:
+        sock.close()
