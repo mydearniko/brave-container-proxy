@@ -894,7 +894,7 @@ index 486e3321b..9dc689efe 100644
      "//services/network/public/cpp",
      "//skia",
 diff --git a/components/containers/core/browser/containers_service.cc b/components/containers/core/browser/containers_service.cc
-index 626d5ee8a..dd948b8eb 100644
+index 626d5ee8a..217eb316a 100644
 --- a/components/containers/core/browser/containers_service.cc
 +++ b/components/containers/core/browser/containers_service.cc
 @@ -5,6 +5,8 @@
@@ -933,7 +933,7 @@ index 626d5ee8a..dd948b8eb 100644
 +  }
 +
 +  std::vector<std::string> stale_ids;
-+  for (const auto& item : proxies) {
++  for (const auto item : proxies) {
 +    const std::string& id = item.first;
 +    if (!live_ids.contains(id) && !HasLocallyUsedContainerInPrefs(prefs, id)) {
 +      stale_ids.push_back(id);
@@ -2359,7 +2359,7 @@ index 000000000..9daefaccb
 +#endif  // BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_CONTEXT_H_
 diff --git a/browser/net/storage_partition_proxy_service.cc b/browser/net/storage_partition_proxy_service.cc
 new file mode 100644
-index 000000000..d3db398ed
+index 000000000..f1e07fcee
 --- /dev/null
 +++ b/browser/net/storage_partition_proxy_service.cc
 @@ -0,0 +1,295 @@
@@ -2623,7 +2623,7 @@ index 000000000..d3db398ed
 +                 }) > 0;
 +
 +  const bool in_memory = browser_context->IsOffTheRecord();
-+  for (const auto& item : dict) {
++  for (const auto item : dict) {
 +    if (item.first.empty()) {
 +      continue;
 +    }
