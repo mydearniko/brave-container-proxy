@@ -3893,10 +3893,10 @@ index 000000000..efc8d0732
 +#endif  // BRAVE_BROWSER_NET_STORAGE_PARTITION_PROXY_SERVICE_FACTORY_H_
 diff --git a/components/containers/core/browser/container_proxy.cc b/components/containers/core/browser/container_proxy.cc
 new file mode 100644
-index 000000000..92e9fbfe9
+index 000000000..d3649d9a1
 --- /dev/null
 +++ b/components/containers/core/browser/container_proxy.cc
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,195 @@
 +// Copyright (c) 2026 The Brave Authors. All rights reserved.
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -3920,8 +3920,10 @@ index 000000000..92e9fbfe9
 +#include "third_party/re2/src/re2/re2.h"
 +
 +#if BUILDFLAG(IS_WIN)
-+#include <wincrypt.h>
 +#include <windows.h>
++
++// Requires the Win32 types from windows.h; keep in a separate include group.
++#include <wincrypt.h>
 +#endif
 +
 +namespace containers {
