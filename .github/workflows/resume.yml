@@ -1,0 +1,63 @@
+name: Continue timed Windows build
+
+on:
+  workflow_run:
+    workflows: ['Build Brave Containers']
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  resume:
+    if: >-
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # No checkout or execution of downloaded artifacts with the write token.
+      - name: Continue only when the compile step ran out of time and saved its state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json, os, re, subprocess
+          from datetime import datetime
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          with open(os.environ['GITHUB_EVENT_PATH']) as f:
+              run = json.load(f)['workflow_run']
+          title = run['display_title']
+          part = re.fullmatch(r'Brave Windows - part ([1-9][0-9]*)', title)
+          if not part and title != 'Build Brave Containers':
+              raise SystemExit('Unknown build title')
+          number = int(part[1]) if part else 1
+          if number >= 8:
+              print('Stopped at the automatic segment limit.')
+              raise SystemExit(0)
+
+          run_id = str(run['id'])
+          endpoint = f'repos/{repo}/actions/runs/{run_id}'
+          def get(path):
+              return json.loads(subprocess.check_output(['gh', 'api', endpoint + path]))
+
+          job, = get('/jobs')['jobs']
+          step = next(s for s in job['steps'] if s['name'] == 'Compile Brave and package portable zip')
+          if step['conclusion'] != 'failure':
+              print('Not a compile timeout.')
+              raise SystemExit(0)
+          elapsed = datetime.fromisoformat(step['completed_at']) - datetime.fromisoformat(step['started_at'])
+          if elapsed.total_seconds() < 300 * 60:
+              print('Compilation stopped before the time limit. Fix the error before resuming.')
+              raise SystemExit(0)
+          if not any(a['name'] == 'windows-objects' and not a['expired'] and a['size_in_bytes'] > 0
+                     for a in get('/artifacts')['artifacts']):
+              raise SystemExit('No checkpoint to resume')
+          subprocess.run(['gh', 'workflow', 'run', 'build.yml', '--repo', repo, '--ref', 'main',
+                          '-f', 'resume_run=' + run_id, '-f', f'part={number + 1}'], check=True)
+          print(f'Started part {number + 1} from {run_id}')
