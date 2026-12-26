@@ -15,6 +15,10 @@ on:
         description: Optional ID of a previous build on main with a Windows checkpoint
         required: false
         type: string
+      package_only:
+        description: Repackage a completed chrome.7z from resume_run and test it without recompiling
+        type: boolean
+        default: false
       object_runs:
         description: Comma-separated parallel workflow run IDs to link
         required: false
@@ -65,6 +69,7 @@ jobs:
           "LongPathsEnabled: $($lp.LongPathsEnabled)"
 
       - name: Enable Developer Mode and long paths on hosted runner
+        if: ${{ !inputs.package_only }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -76,6 +81,7 @@ jobs:
           if ($check -ne 1) { throw "Developer Mode registry value is $check" }
 
       - name: Install missing Windows SDK 10.0.28000.0 on hosted runner
+        if: ${{ !inputs.package_only }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -112,12 +118,14 @@ jobs:
           Write-Host "Verified SDK 10.0.28000.0 headers in $includeDir"
 
       - name: Set up Node.js
+        if: ${{ !inputs.package_only }}
         uses: actions/setup-node@v4
         with:
           node-version: '26.13.1'
           check-latest: false
 
       - name: Set up pnpm
+        if: ${{ !inputs.package_only }}
         uses: pnpm/action-setup@v4
         with:
           version: 11.28.11
@@ -133,6 +141,7 @@ jobs:
         shell: pwsh
         env:
           RUN_ID: ${{ inputs.resume_run }}
+          PACKAGE_ONLY: ${{ inputs.package_only }}
           GH_TOKEN: ${{ github.token }}
         run: |
           if ($env:RUN_ID -notmatch '^[0-9]+$') { throw 'Expected a numeric run ID' }
@@ -140,6 +149,12 @@ jobs:
           if ($run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main' -or
               $run.path -ne '.github/workflows/build.yml' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
             throw 'Not a trusted Windows build from this repository'
+          }
+          if ($env:PACKAGE_ONLY -eq 'true') {
+            $patch = "repos/$env:GITHUB_REPOSITORY/contents/brave.patch?ref="
+            $builtPatch = gh api "$patch$($run.head_sha)" --jq '.sha'
+            $currentPatch = gh api "$patch$env:GITHUB_SHA" --jq '.sha'
+            if (!$builtPatch -or $builtPatch -ne $currentPatch) { throw 'Checkpoint has a different patch' }
           }
 
       - name: Download previous compiler state
@@ -153,7 +168,7 @@ jobs:
 
       - name: Restore previously compiled Brave objects
         id: warm
-        if: github.ref == 'refs/heads/main' && inputs.shard == '' && inputs.resume_run == '' && inputs.object_runs == ''
+        if: github.ref == 'refs/heads/main' && inputs.shard == '' && inputs.resume_run == '' && inputs.object_runs == '' && !inputs.package_only
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.SNAPSHOT }}
@@ -241,10 +256,21 @@ jobs:
 
       - name: Compile Brave and package portable zip
         id: compile
+        env:
+          PACKAGE_ONLY: ${{ inputs.package_only }}
         shell: powershell
         timeout-minutes: 300
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:PACKAGE_ONLY -eq 'true') {
+            if (!(Test-Path "$env:SNAPSHOT\Static.7z")) { throw 'Repackaging requires resume_run' }
+            & .\build.ps1 -Snapshot $env:SNAPSHOT -PackageOnly
+            if ($LASTEXITCODE) { throw 'Repackaging failed' }
+            if ((Get-ChildItem $env:SNAPSHOT -File | Measure-Object Length -Sum).Sum -le 9GB) {
+              'fits=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            }
+            exit 0
+          }
           if ($env:SHARD -eq 'graph') {
             & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -GraphOnly
             exit $LASTEXITCODE
@@ -330,7 +356,7 @@ jobs:
       - name: Archive Siso state for the next Windows build
         id: save
         if: >-
-          !cancelled() && inputs.shard == '' &&
+          !cancelled() && inputs.shard == '' && !inputs.package_only &&
           (steps.compile.outcome == 'failure' ||
            (steps.compile.outcome == 'success' && github.ref == 'refs/heads/main' && steps.warm.outputs.cache-hit != 'true'))
         shell: pwsh
@@ -348,7 +374,7 @@ jobs:
           if ($bytes -le 9GB) { 'fits=true' >> $env:GITHUB_OUTPUT }
 
       - name: Cache compiled objects for subsequent patch builds
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && steps.save.outputs.fits == 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.compile.outcome == 'success' && (steps.save.outputs.fits == 'true' || steps.compile.outputs.fits == 'true') }}
         uses: actions/cache/save@v4
         with:
           path: ${{ env.SNAPSHOT }}

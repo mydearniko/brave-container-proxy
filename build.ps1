@@ -6,6 +6,7 @@ param(
   [string]$ObjectParts = '',
   [switch]$GraphOnly,
   [switch]$SyncOnly,
+  [switch]$PackageOnly,
   [ValidateRange(-1, 25)]
   [int]$Shard = -1,
 
@@ -74,7 +75,83 @@ function Add-GitEnvConfig {
   $env:GIT_CONFIG_COUNT = [string]($count + 1)
 }
 
+function Publish-PortableZip {
+  param([string]$BuiltZip, [string]$StartFull)
+  $builtItem = Get-Item -LiteralPath $builtZip -ErrorAction Stop
+  if ($builtItem.Length -le 0) { throw "Built archive is empty: $builtZip" }
+  Write-Log "Built archive: $builtZip ($([math]::Round($builtItem.Length / 1MB, 1)) MB)"
+
+  Add-Type -AssemblyName System.IO.Compression
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+  $repoDist = Join-Path $PSScriptRoot 'dist'
+  New-Item -ItemType Directory -Force -Path $repoDist | Out-Null
+  $outZip = Join-Path $repoDist 'BraveContainers.zip'
+  $tmpZip = Join-Path $repoDist ('.BraveContainers-' + [guid]::NewGuid().ToString('N').Substring(0, 10) + '.tmp')
+  try {
+    # Copy built zip and add only Start Brave.cmd (no recompression or unrelated paths).
+    Copy-Item -LiteralPath $builtZip -Destination $tmpZip -Force
+
+    $archive = [System.IO.Compression.ZipFile]::Open($tmpZip, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+      $existingCmd = $archive.GetEntry('Start Brave.cmd')
+      if ($existingCmd) { $existingCmd.Delete() }
+      [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+        $archive, $startFull, 'Start Brave.cmd', [System.IO.Compression.CompressionLevel]::Optimal)
+    }
+    finally {
+      $archive.Dispose()
+    }
+
+    # Verify archive entries are present and non-empty before replacing output.
+    $checkZip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
+    try {
+      $exe = $checkZip.GetEntry('brave.exe')
+      $cmd = $checkZip.GetEntry('Start Brave.cmd')
+      $dlls = @($checkZip.Entries | Where-Object { $_.FullName -like '*/chrome.dll' -and $_.Length -gt 0 })
+      if ($null -eq $exe -or $exe.Length -le 0 -or
+          $null -eq $cmd -or $cmd.Length -le 0 -or
+          $dlls.Count -eq 0) {
+        throw 'BraveContainers.zip verification failed (need non-empty brave.exe, Start Brave.cmd, and version/chrome.dll).'
+      }
+    }
+    finally {
+      $checkZip.Dispose()
+    }
+
+    # Same-volume move; replaces output only after packaging and verification succeeded.
+    Move-Item -LiteralPath $tmpZip -Destination $outZip -Force
+
+    $hash = (Get-FileHash -LiteralPath $outZip -Algorithm SHA256).Hash
+    $sizeMb = [math]::Round((Get-Item -LiteralPath $outZip).Length / 1MB, 1)
+    Write-Log "Created $outZip ($sizeMb MB, SHA256 $hash)"
+  }
+  finally {
+    if (Test-Path -LiteralPath $tmpZip) {
+      Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 try {
+  if ($PackageOnly) {
+    # Same input and archive root as brave:create_dist_zips on Windows.
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('bc-pack-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work | Out-Null
+    try {
+      $checkpoint = Join-Path $Snapshot 'Static.7z'
+      Invoke-Native 7z @('x', '-y', "-o$work", $checkpoint, 'Static/chrome.7z')
+      Invoke-Native 7z @('x', '-y', "-o$work", (Join-Path $work 'Static/chrome.7z'))
+      $builtZip = Join-Path $work 'brave.zip'
+      Push-Location -LiteralPath (Join-Path $work 'Chrome-bin')
+      try { Invoke-Native 7z @('a', '-tzip', '-mx=5', $builtZip, '.') }
+      finally { Pop-Location }
+      if (!$StartScriptPath) { $StartScriptPath = Join-Path $PSScriptRoot 'Start Brave.cmd' }
+      Publish-PortableZip $builtZip (Resolve-Path -LiteralPath $StartScriptPath).ProviderPath
+    }
+    finally { Remove-Item -LiteralPath $work -Recurse -Force }
+    return
+  }
   if ($env:OS -ne 'Windows_NT') {
     throw "build.ps1 must run on Windows (got OS=$env:OS)."
   }
@@ -357,60 +434,7 @@ try {
   }
   $distDir = Join-Path $outDir 'dist'
   $builtZip = Join-Path $distDir ("brave-v" + $braveVersion + "-win32-x64.zip")
-  $builtItem = Get-Item -LiteralPath $builtZip -ErrorAction Stop
-  if ($builtItem.Length -le 0) { throw "Built archive is empty: $builtZip" }
-  Write-Log "Built archive: $builtZip ($([math]::Round($builtItem.Length / 1MB, 1)) MB)"
-
-  Add-Type -AssemblyName System.IO.Compression
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-  $repoDist = Join-Path $PSScriptRoot 'dist'
-  New-Item -ItemType Directory -Force -Path $repoDist | Out-Null
-  $outZip = Join-Path $repoDist 'BraveContainers.zip'
-  $tmpZip = Join-Path $repoDist ('.BraveContainers-' + [guid]::NewGuid().ToString('N').Substring(0, 10) + '.tmp')
-  try {
-    # Copy built zip and add only Start Brave.cmd (no recompression or unrelated paths).
-    Copy-Item -LiteralPath $builtZip -Destination $tmpZip -Force
-
-    $archive = [System.IO.Compression.ZipFile]::Open($tmpZip, [System.IO.Compression.ZipArchiveMode]::Update)
-    try {
-      $existingCmd = $archive.GetEntry('Start Brave.cmd')
-      if ($existingCmd) { $existingCmd.Delete() }
-      [void][System.IO.Compression.ZipArchiveExtensions]::CreateEntryFromFile(
-        $archive, $startFull, 'Start Brave.cmd', [System.IO.Compression.CompressionLevel]::Optimal)
-    }
-    finally {
-      $archive.Dispose()
-    }
-
-    # Verify archive entries are present and non-empty before replacing output.
-    $checkZip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
-    try {
-      $exe = $checkZip.GetEntry('brave.exe')
-      $cmd = $checkZip.GetEntry('Start Brave.cmd')
-      $dlls = @($checkZip.Entries | Where-Object { $_.FullName -like '*/chrome.dll' -and $_.Length -gt 0 })
-      if ($null -eq $exe -or $exe.Length -le 0 -or
-          $null -eq $cmd -or $cmd.Length -le 0 -or
-          $dlls.Count -eq 0) {
-        throw 'BraveContainers.zip verification failed (need non-empty brave.exe, Start Brave.cmd, and version/chrome.dll).'
-      }
-    }
-    finally {
-      $checkZip.Dispose()
-    }
-
-    # Same-volume move; replaces output only after packaging and verification succeeded.
-    Move-Item -LiteralPath $tmpZip -Destination $outZip -Force
-
-    $hash = (Get-FileHash -LiteralPath $outZip -Algorithm SHA256).Hash
-    $sizeMb = [math]::Round((Get-Item -LiteralPath $outZip).Length / 1MB, 1)
-    Write-Log "Created $outZip ($sizeMb MB, SHA256 $hash)"
-  }
-  finally {
-    if (Test-Path -LiteralPath $tmpZip) {
-      Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
-    }
-  }
+  Publish-PortableZip $builtZip $startFull
 }
 catch {
   Write-Host ("[build.ps1] FAILED: " + $_.Exception.Message)
