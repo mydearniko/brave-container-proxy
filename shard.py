@@ -11,6 +11,9 @@ import sys
 COUNT = 18
 ROOT = 'brave:create_dist_zips'
 DEPS_HEADER = b'# siso_deps\n\x01\0\0\0'
+# The wasm build exposes wasm-bindgen.exe and wasm-opt.exe, not Cargo's
+# transient cxxbridge symlinks, whose parent traversal 7-Zip rejects.
+SKIP_SCRATCH = '-x!' + str(Path('Static/gen/brave/tools/crates/wasm_crates/release/build/scratch'))
 
 
 def plan(lines):
@@ -133,7 +136,7 @@ def save(out, index, dest):
         paths = ['Static/' + p for p in [*built, '.siso_deps', '.siso_fs_state', 'bc-plan.json']]
     filelist = out.parent / 'archive-list.txt'
     filelist.write_text('\n'.join(paths), encoding='utf-8')
-    subprocess.run(['7z', 'a', '-t7z', '-mx=1', '-mmt=4', '-snl', '-scsUTF-8', archive,
+    subprocess.run(['7z', 'a', '-t7z', '-mx=1', '-mmt=4', '-snl', '-scsUTF-8', SKIP_SCRATCH, archive,
                     '@' + str(filelist)], cwd=out.parent, check=True)
 
 

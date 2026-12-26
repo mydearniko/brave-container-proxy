@@ -340,7 +340,7 @@ jobs:
             throw 'No incremental state available'
           }
           Get-PSDrive C,D | Format-Table Name,Free,Used
-          7z a -t7z -mx=1 -mmt=4 -snl '-x!Static\dist' "$env:SNAPSHOT\Static.7z" Static
+          7z a -t7z -mx=1 -mmt=4 -snl '-x!Static\dist' '-x!Static\gen\brave\tools\crates\wasm_crates\release\build\scratch' "$env:SNAPSHOT\Static.7z" Static
           if ($LASTEXITCODE) { throw 'Checkpoint compression failed' }
           $bytes = (Get-ChildItem $env:SNAPSHOT -File | Measure-Object Length -Sum).Sum
           "Checkpoint size: $bytes bytes"

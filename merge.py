@@ -11,7 +11,7 @@ import tempfile
 
 import zstandard
 from checkpoint_pb2 import Record, State
-from shard import COUNT, DEPS_HEADER, REPAIR_COUNT
+from shard import COUNT, DEPS_HEADER, REPAIR_COUNT, SKIP_SCRATCH
 
 
 def records(folder):
@@ -126,7 +126,7 @@ def import_deps(folder, out, paths, wanted, hashes, entries, files):
 
 
 def extract(archive, directory):
-    subprocess.run(['7z', 'x', '-y', '-o' + str(directory), archive], check=True)
+    subprocess.run(['7z', 'x', '-y', SKIP_SCRATCH, '-o' + str(directory), archive], check=True)
     return directory / 'Static'
 
 

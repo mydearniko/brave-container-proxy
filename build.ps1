@@ -302,7 +302,7 @@ try {
     New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
     if (!$ObjectParts -and (Test-Path $archivePath)) {
       if (!(Test-Path $manifestPath)) { throw 'Missing source manifest' }
-      Invoke-Native 7z @('x', '-y', "-o$srcDir\out", $archivePath)
+      Invoke-Native 7z @('x', '-y', '-x!Static\gen\brave\tools\crates\wasm_crates\release\build\scratch', "-o$srcDir\out", $archivePath)
       Remove-Item -LiteralPath $archivePath
     }
     Invoke-Native python @((Join-Path $PSScriptRoot 'input_times.py'), $srcDir, $manifestPath)
