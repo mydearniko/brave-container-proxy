@@ -24,18 +24,37 @@ def plan(lines):
                 graph[path] = (row['output'],)
     if ROOT not in graph:
         raise ValueError(f'Missing {ROOT} in Ninja graph')
+    # Snapshot and code-cache generators link most of Chromium. Their few
+    # downstream objects must wait for the link job instead of blocking every VM.
+    late = {'v8_context_snapshot_generator.exe', 'code_cache_generator.exe', 'mksnapshot.exe'}
+    # Group browser objects that require the same certificate generation tools.
+    # Shard zero keeps their generated files for the final build.
+    browser = {'root_store_tool.exe', 'signer_set_tool.exe', 'transport_security_state_generator.exe'}
     seen = set()
-    stack = [ROOT]
-    while stack:
-        target = stack.pop()
-        if target in seen or target not in graph:
-            continue
-        seen.add(target)
-        stack.extend(graph[target])
-    # Spread adjacent files within large libraries (Blink, V8, Chrome) over all jobs.
+
+    def visit(path):
+        if path in seen or path not in graph:
+            return
+        seen.add(path)
+        for dep in graph[path]:
+            visit(dep)
+            if dep in late:
+                late.add(path)
+            if dep in browser:
+                browser.add(path)
+
+    visit(ROOT)
     objects = sorted(p for p in seen if p.endswith('.obj'))
-    print(f'{len(seen)} reachable outputs, {len(objects)} object files', flush=True)
-    return objects
+    heavy = [p for p in objects if p in browser and p not in late]
+    other = [p for p in objects if p not in browser and p not in late]
+    print(f'{len(objects)} objects: {len(heavy)} browser, {len(other)} independent, '
+          f'{len(objects)-len(heavy)-len(other)} deferred to link', flush=True)
+    # Balance the remaining work while avoiding a second compilation of every
+    # browser prerequisite on the independent workers.
+    groups = 7 if heavy else 0
+    chunks = [heavy[i::groups] for i in range(groups)]
+    chunks.extend(other[i::COUNT-groups] for i in range(COUNT-groups))
+    return objects, chunks
 
 
 def query(out):
@@ -59,10 +78,10 @@ def export_graph(out, dest):
 
 
 def generate(out, index):
-    objects = plan(query(out))
+    objects, chunks = plan(query(out))
     if len(objects) < COUNT:
         raise ValueError('Not enough objects in release graph')
-    selected = objects[index::COUNT]
+    selected = chunks[index]
     fingerprint = hashlib.sha256('\n'.join(objects).encode()).hexdigest()
     print(f'Shard {index}: {len(selected)} objects, graph {fingerprint}', flush=True)
     (out / 'bc-plan.json').write_text(json.dumps({'index': index, 'graph': fingerprint,
