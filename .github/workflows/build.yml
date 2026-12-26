@@ -238,6 +238,8 @@ jobs:
         if: inputs.shard == ''
         id: smoke
         shell: powershell
+        env:
+          BRAVE_SMOKE_SCREENSHOTS: ${{ runner.temp }}/brave-smoke-ui
         run: |
           $ErrorActionPreference = 'Stop'
           $zipPath = Join-Path $env:GITHUB_WORKSPACE 'dist\BraveContainers.zip'
@@ -279,3 +281,12 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
+
+      - name: Upload test profile settings screenshots
+        if: ${{ !cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: BraveContainers-UI
+          path: ${{ runner.temp }}/brave-smoke-ui/*.png
+          if-no-files-found: warn
+          retention-days: 3

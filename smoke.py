@@ -67,6 +67,11 @@ def open_settings(settings) -> None:
         toggle.click()
     expect(add_btn).to_be_visible()
 
+def capture_settings(page, name: str) -> None:
+    output = os.environ.get('BRAVE_SMOKE_SCREENSHOTS')
+    if output:
+        page.screenshot(path=Path(output) / f'{name}.png', animations='disabled')
+
 def row(settings, name: str):
     return settings.locator("settings-brave-content-containers div.container[data-drag-id]").filter(
         has=settings.locator("div.label", has_text=re.compile(rf"^\s*{re.escape(name)}\s*$")))
@@ -139,6 +144,8 @@ def run_smoke(brave_exe: str) -> None:
                     open_settings(settings)
                     add_container(settings, NAME_A, uri_a)
                     add_container(settings, NAME_B, uri_b)
+                    row(settings, NAME_B).scroll_into_view_if_needed()
+                    capture_settings(settings, 'containers')
 
                     settings.bring_to_front()
                     win, hits0 = window_id(ctx, settings), canary.hits
@@ -226,6 +233,7 @@ def run_smoke(brave_exe: str) -> None:
                     open_edit(settings2, NAME_A)
                     _, n, p, _ = dlg_parts(settings2)
                     expect(n).to_have_value(NAME_A); expect(p).to_have_value(uri_a)
+                    capture_settings(settings2, 'edit-proxy')
 
                     with dead_proxy() as dead_uri:
                         hits_before = canary.hits
