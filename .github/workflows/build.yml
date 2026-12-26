@@ -7,6 +7,8 @@ on:
       shard:
         type: string
         required: true
+      repair:
+        type: string
   workflow_dispatch:
     inputs:
       resume_run:
@@ -157,6 +159,29 @@ jobs:
           key: brave-win-ae3cd857c10b-v1-${{ hashFiles('brave.patch', 'build.ps1') }}
           restore-keys: brave-win-ae3cd857c10b-v1-
 
+      - name: Identify missing objects from interrupted workers
+        if: inputs.repair != ''
+        env:
+          REPAIR: ${{ inputs.repair }}
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          if ($env:REPAIR -notmatch '^(\d+):(\d+(,\d+)*)$') { throw 'Expected run-id:shard-ids' }
+          $id = $Matches[1]
+          $indices = $Matches[2].Split(',')
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id" | ConvertFrom-Json
+          if ($run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main' -or
+              $run.path -ne '.github/workflows/parallel.yml' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw 'Not a trusted compiler run'
+          }
+          foreach ($n in $indices) {
+            gh run download $id --name "objects-$n" --dir D:\partial
+            if ($LASTEXITCODE) { throw "Missing partial shard $n" }
+            7z x -y "-oD:\partial\$n" "D:\partial\part-$n.7z"
+            if ($LASTEXITCODE) { throw "Cannot extract shard $n" }
+          }
+          'PARTIAL_OBJECTS=D:\partial' >> $env:GITHUB_ENV
+
       - name: Fetch trusted Windows object archives
         if: inputs.object_runs != ''
         shell: pwsh
@@ -173,11 +198,14 @@ jobs:
             $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id" | ConvertFrom-Json
             if ($run.event -ne 'workflow_dispatch' -or $run.head_branch -ne 'main' -or
                 $run.path -ne '.github/workflows/parallel.yml' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
-                ($sha -and $sha -ne $run.head_sha)) { throw 'Not matching main-branch compiler runs' }
-            $sha = $run.head_sha
+                ($sha -and $sha -ne $run.head_sha -and $run.head_sha -ne $env:GITHUB_SHA)) {
+              throw 'Not matching main-branch compiler runs'
+            }
+            if (!$sha) { $sha = $run.head_sha }
             $archives = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" | ConvertFrom-Json
             foreach ($artifact in $archives.artifacts) {
               if (!$artifact.expired -and $artifact.name -match '^objects-([0-9]+)$') {
+                if ($sha -ne $run.head_sha -and [int]$Matches[1] -lt 18) { throw 'Only repair shards may use the new revision' }
                 $file = Join-Path $parts "part-$($Matches[1]).7z"
                 if (Test-Path $file) { throw "Duplicate compiler shard: $file" }
                 gh run download $id --name $artifact.name --dir $parts

@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -77,12 +78,31 @@ def export_graph(out, dest):
                                 or k.endswith(('outputs', 'inputs'))}) + '\n')
 
 
+REPAIR_COUNT = 8
+
+
+def remaining(folder, chunks, fingerprint):
+    missing = []
+    for path in folder.glob('*/Static/bc-plan.json'):
+        previous = json.loads(path.read_text(encoding='utf-8'))
+        if previous['graph'] != fingerprint or previous['objects'] != chunks[previous['index']]:
+            raise ValueError('Interrupted workers used a different object plan')
+        missing.extend(p for p in previous['objects'] if not (path.parent / p).is_file())
+    return sorted(missing)
+
+
 def generate(out, index):
     objects, chunks = plan(query(out))
     if len(objects) < COUNT:
         raise ValueError('Not enough objects in release graph')
-    selected = chunks[index]
     fingerprint = hashlib.sha256('\n'.join(objects).encode()).hexdigest()
+    if index < COUNT:
+        selected = chunks[index]
+    else:
+        missing = remaining(Path(os.environ['PARTIAL_OBJECTS']), chunks, fingerprint)
+        selected = missing[index - COUNT::REPAIR_COUNT]
+        if not selected:
+            raise ValueError('No missing objects for this repair worker')
     print(f'Shard {index}: {len(selected)} objects, graph {fingerprint}', flush=True)
     (out / 'bc-plan.json').write_text(json.dumps({'index': index, 'graph': fingerprint,
                                                   'objects': selected}), encoding='utf-8')

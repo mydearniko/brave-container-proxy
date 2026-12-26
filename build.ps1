@@ -5,7 +5,7 @@ param(
   [string]$Snapshot = '',
   [string]$ObjectParts = '',
   [switch]$GraphOnly,
-  [ValidateRange(-1, 17)]
+  [ValidateRange(-1, 25)]
   [int]$Shard = -1,
 
   [string]$BaseDir = '',

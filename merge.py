@@ -11,7 +11,7 @@ import tempfile
 
 import zstandard
 from checkpoint_pb2 import Record, State
-from shard import COUNT, DEPS_HEADER
+from shard import COUNT, DEPS_HEADER, REPAIR_COUNT
 
 
 def records(folder):
@@ -107,21 +107,23 @@ def merge(parts, output):
         if entry is not None:
             restore_precision(out / p, entry)
     total = 0
-    for index in range(1, COUNT):
+    for index in range(1, COUNT + REPAIR_COUNT):
         archive = parts / f'part-{index}.7z'
         if not archive.exists():
-            print(f'No shard {index}; its objects will be compiled during final build')
+            if index < COUNT:
+                print(f'No shard {index}; its objects will be compiled during final build')
             continue
         with tempfile.TemporaryDirectory(dir=output) as tmp:
             folder = extract(archive, Path(tmp))
             plan = json.loads((folder / 'bc-plan.json').read_text(encoding='utf-8'))
-            if index != plan['index'] or plan['graph'] != baseline['graph'] or not targets.isdisjoint(plan['objects']):
+            built = {p for p in plan['objects'] if (folder / p).is_file()}
+            if index != plan['index'] or plan['graph'] != baseline['graph'] or not targets.isdisjoint(built):
                 raise ValueError(f'Incompatible object graph in shard {index}')
-            targets.update(plan['objects'])
+            targets.update(built)
             other = read_state(folder)
             if state.digest_function != other.digest_function:
                 raise ValueError('Different Siso digest functions')
-            wanted = {p for p in plan['objects'] if (folder / p).is_file() and not (out / p).exists()}
+            wanted = {p for p in built if not (out / p).exists()}
             by_path = {key(out / p): p for p in wanted}
             candidates = {}
             conflicts = set()
