@@ -211,6 +211,9 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             edit_proxy(settings, name_a, good_a, wrong)
             rejects = server.rejections
             expect_blocked(a, canary)
+            # A second attempt now leaves an isolated network error document
+            # via about:blank. It must still be in the same container.
+            expect_blocked(a, canary)
             if server.rejections <= rejects:
                 raise AssertionError('The proxy never rejected the wrong password')
             b.reload(); body_has(b, 'AUTH_BETA')
@@ -251,6 +254,13 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             b.bring_to_front(); body_has(b, 'AUTH_BETA')
             a.evaluate("localStorage.setItem('testContainer', 'A')")
             b.evaluate("localStorage.setItem('testContainer', 'B')")
+            blank = cli_open(ctx, brave_exe, udd, name_a, 'about:blank')
+            blank.goto(canary.url)
+            body_has(blank, 'AUTH_ALPHA')
+            if blank.evaluate("localStorage.getItem('testContainer')") != 'A':
+                raise AssertionError('Blank tab did not inherit the saved container')
+            blank.close()
+            print('PASS: new about:blank tab retained the authenticated container', flush=True)
             settings = ctx.new_page(); open_settings(settings)
             expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
             edit_proxy(settings, name_b, good_b, '')
@@ -279,14 +289,16 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
         entry['dpapi'] = entries[1]['dpapi']
         prefs_path.write_text(json.dumps(prefs), encoding='utf-8')
         attempts = server.attempts
-        ctx = launch(pw, brave_exe, udd, netlog=netlog)
+        ctx = launch(pw, brave_exe, udd)
         try:
             settings = ctx.pages[0]
             open_settings(settings)
             expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
             a = cli_open(ctx, brave_exe, udd, name_a, canary.url + '?copied')
-            expect(a).to_have_url(re.compile(r'^chrome-error://|\?copied$'))
+            expect(a).to_have_url(re.compile(r'^chrome-error://'))
             a.wait_for_load_state()
+            if server.attempts != attempts or canary.hits != baseline + 1:
+                raise AssertionError('Copied credential reached the proxy or origin on first load')
             expect_blocked(a, canary)
             if server.attempts != attempts:
                 raise AssertionError('Copied credentials reached the SOCKS server')
@@ -294,10 +306,6 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
                 raise AssertionError('Unreadable credentials fell back to DIRECT')
         finally:
             ctx.close()
-            if sys.exc_info()[0] is not None:
-                events = netlog.read_text(encoding='utf-8')
-                print(f'DIAG: invalid proxy in network log={"invalid.invalid" in events}, '
-                      f'direct hits={canary.hits - baseline - 1}, SOCKS attempts={server.attempts - attempts}', flush=True)
         saved = json.loads(prefs_path.read_text(encoding='utf-8'))
         if saved['brave']['containers']['proxies'].get(ids[name_a]) != entry:
             raise AssertionError('Browser did not retain the copied test entry')

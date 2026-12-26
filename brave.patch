@@ -4140,6 +4140,34 @@ index 000000000..b774b6c85
 +}  // namespace containers
 +
 +#endif  // BRAVE_COMPONENTS_CONTAINERS_CORE_BROWSER_CONTAINER_PROXY_H_
+diff --git a/chromium_src/content/browser/browsing_instance.cc b/chromium_src/content/browser/browsing_instance.cc
+new file mode 100644
+index 000000000..7905a8c6e
+--- /dev/null
++++ b/chromium_src/content/browser/browsing_instance.cc
+@@ -0,0 +1,22 @@
++/* Copyright (c) 2026 The Brave Authors. All rights reserved.
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#include "content/browser/browsing_instance.h"
++
++#include "content/browser/site_instance_impl.h"
++#include "content/public/browser/content_browser_client.h"
++#include "content/public/common/content_client.h"
++
++// A fresh SiteInstance for about:blank normally remains unassigned, so its
++// default SiteInfo loses the fixed partition. This also happens when leaving
++// an isolated error page. Assign the computed SiteInfo for containers just as
++// Chromium does for guests, before the first network request can use it.
++#define ShouldAssignSiteForUrlInfo(info)                             \
++  ShouldAssignSiteForUrlInfo(info) ||                                \
++      (is_fixed_storage_partition_ &&                                \
++       GetContentClient()->browser()->ShouldInheritStoragePartition( \
++           site_info.GetStoragePartitionConfig()))
++#include <content/browser/browsing_instance.cc>
++#undef ShouldAssignSiteForUrlInfo
 diff --git a/chromium_src/services/network/url_loader_util.cc b/chromium_src/services/network/url_loader_util.cc
 new file mode 100644
 index 000000000..db7fd1644
