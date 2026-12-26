@@ -1,10 +1,12 @@
-"""Loopback-only SOCKS5 marker proxy, HTTP canary origin, and dead proxy fixtures."""
+"""Local-only proxy, WebRTC and HTTP canaries for the disposable browser profile."""
 
 import base64
 import contextlib
 import hashlib
+import hmac
 import html
 import http.server
+import ipaddress
 import socket
 import socketserver
 import ssl
@@ -18,6 +20,10 @@ from pathlib import Path
 _TIMEOUT_S = 10.0
 _ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 TLS_HOST = 'socks-container.test'
+RTC_RELAY_HOST = 'relay.container.test'
+RELAY_IP = '192.0.2.10'
+MAPPED_IP = '198.51.100.20'
+_STUN_COOKIE = 0x2112A442
 
 def _test_tls() -> tuple[ssl.SSLContext, str]:
     # No trust-store changes. Only the ephemeral key is pinned in the
@@ -63,6 +69,7 @@ class _Socks5Server(socketserver.ThreadingTCPServer):
         self.rejections = 0
         self.protocol_errors = 0
         self.mode = "normal"
+        self.rtc: _RtcProbe | None = None
         super().__init__(("127.0.0.1", 0), _Socks5Handler)
 
     def handle_error(self, *args: object) -> None:
@@ -130,6 +137,14 @@ class _Socks5Handler(socketserver.BaseRequestHandler):
             if ver != 5 or cmd != 1:
                 conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
                 return
+            rtc = server.rtc
+            if (rtc is not None and port == rtc.tcp_port
+                    and host in (rtc.host, RTC_RELAY_HOST, TLS_HOST)):
+                conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                if host == TLS_HOST:
+                    conn = server.tls.wrap_socket(conn, server_side=True)
+                rtc.handle_turn(conn, marker, host)
+                return
             https = host == TLS_HOST and port == 443 and server.tls is not None
             if not https and (host.lower() not in _ALLOWED_HOSTS or port != server.target_port):
                 conn.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
@@ -157,6 +172,75 @@ class _Socks5Handler(socketserver.BaseRequestHandler):
             if isinstance(conn, ssl.SSLSocket):
                 conn.close()
 
+
+def _xor_address(kind: int, address: str, port: int) -> bytes:
+    return struct.pack('!HHHHI', kind, 8, 1, port ^ (_STUN_COOKIE >> 16),
+                       int(ipaddress.IPv4Address(address)) ^ _STUN_COOKIE)
+
+
+def _allocate_request(conn: socket.socket) -> tuple[bytes, bytes]:
+    kind, length, cookie, txn = struct.unpack('!HHI12s', _recv_exact(conn, 20))
+    if kind != 0x0003 or cookie != _STUN_COOKIE:
+        raise ValueError('Expected TURN Allocate')
+    return txn, _recv_exact(conn, length)
+
+
+class _RtcProbe:
+    """Observe direct STUN/TURN and serve TURN Allocate only inside SOCKS."""
+
+    def __init__(self) -> None:
+        self.udp_hits = self.direct_tcp = 0
+        self.allocations: list[tuple[str, str]] = []
+        self.closures: list[threading.Event] = []
+
+    def handle_turn(self, conn: socket.socket, marker: str, host: str) -> None:
+        # A browser must ignore unauthenticated Allocate success responses.
+        # Use the standard TURN challenge with disposable test credentials.
+        txn, _ = _allocate_request(conn)
+        challenge = (struct.pack('!HHI', 0x0009, 4, 0x0401) +
+                     struct.pack('!HH8s', 0x0014, 8, b'rtc.test') +
+                     struct.pack('!HH8s', 0x0015, 8, b'testonce'))
+        conn.sendall(struct.pack('!HHI12s', 0x0113, len(challenge), _STUN_COOKIE, txn) + challenge)
+        txn, request = _allocate_request(conn)
+        key = hashlib.md5(b'smoke:rtc.test:smoke').digest()
+        integrity = struct.pack('!HH', 0x0008, 20)
+        offset = request.rfind(integrity)
+        if offset < 0:
+            return
+        signed = struct.pack('!HHI12s', 0x0003, offset + 24, _STUN_COOKIE, txn) + request[:offset]
+        if not hmac.compare_digest(request[offset + 4:offset + 24], hmac.digest(key, signed, 'sha1')):
+            return
+        # RFC 8656 Allocate success. Reserved documentation addresses make
+        # relay candidates distinguishable from any of the runner's addresses.
+        attrs = (_xor_address(0x0016, RELAY_IP, 50000) +
+                 _xor_address(0x0020, MAPPED_IP, 50001) +
+                 struct.pack('!HHI', 0x000D, 4, 600))
+        self.allocations.append((marker, host))
+        closed = threading.Event()
+        self.closures.append(closed)
+        signed = struct.pack('!HHI12s', 0x0103, len(attrs) + 24, _STUN_COOKIE, txn) + attrs
+        conn.sendall(signed + integrity + hmac.digest(key, signed, 'sha1'))
+        try:
+            while conn.recv(1024):
+                pass  # A Refresh by itself does not prove TCP closed.
+        except ConnectionResetError:
+            pass
+        closed.set()
+
+
+class _LocalCanary:
+    def verify_request(self, request, client_address):
+        return client_address[0] in self.local_ips
+
+
+class _StunServer(_LocalCanary, socketserver.UDPServer):
+    pass
+
+
+class _TurnServer(_LocalCanary, socketserver.TCPServer):
+    pass
+
+
 class _Canary:
     def __init__(self, port: int) -> None:
         self.port = port
@@ -182,8 +266,11 @@ class _OriginHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.close_connection = True
-        if self.path.split("?", 1)[0] == "/probe":
-            canary: _Canary = self.server.canary
+        path = self.path.split('?', 1)[0]
+        if path == '/rtc':
+            status, body = '200 OK', b'RTC control'
+        elif path == '/probe':
+            canary = self.server.canary
             with canary._lock:
                 canary._hits += 1
             status, body = "200 OK", b"DIRECT"
@@ -221,6 +308,39 @@ def auth_proxy(target_port: int, accounts: dict[tuple[bytes, bytes], str]) -> It
     server.tls, server.spki = _test_tls()
     with _serve(server):
         yield server
+
+@contextlib.contextmanager
+def rtc_probe(server: _Socks5Server) -> Iterator[_RtcProbe]:
+    probe = _RtcProbe()
+
+    class Stun(socketserver.BaseRequestHandler):
+        def handle(self):
+            data, _ = self.request
+            if len(data) >= 20 and struct.unpack_from('!I', data, 4)[0] == _STUN_COOKIE:
+                probe.udp_hits += 1
+
+    class Turn(socketserver.BaseRequestHandler):
+        def handle(self):
+            probe.direct_tcp += 1
+
+    # WebRTC may exclude loopback adapters. Bind only the runner's private
+    # address and accept packets from the local machine, never forward them.
+    local = {'127.0.0.1'}
+    with contextlib.suppress(OSError):
+        local.update(addr[4][0] for addr in socket.getaddrinfo(
+            socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM))
+    probe.host = next((ip for ip in sorted(local) if not ip.startswith('127.')
+                       and ipaddress.IPv4Address(ip).is_private and ip != '0.0.0.0'), '127.0.0.1')
+    with (_StunServer((probe.host, 0), Stun) as udp, _TurnServer((probe.host, 0), Turn) as tcp):
+        udp.local_ips = tcp.local_ips = local
+        probe.udp_port, probe.tcp_port = udp.server_address[1], tcp.server_address[1]
+        with _serve(udp), _serve(tcp):
+            server.rtc = probe
+            try:
+                yield probe
+            finally:
+                server.rtc = None
+
 
 @contextlib.contextmanager
 def origin() -> Iterator[_Canary]:

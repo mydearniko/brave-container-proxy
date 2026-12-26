@@ -15,7 +15,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
-from smoke_servers import TLS_HOST, auth_proxy, dead_proxy, origin, proxy
+from smoke_servers import (MAPPED_IP, RELAY_IP, RTC_RELAY_HOST, TLS_HOST,
+                           auth_proxy, dead_proxy, origin, proxy, rtc_probe)
 
 NAME_A, NAME_B = "SmokeProxyAlpha", "SmokeProxyBeta"
 
@@ -169,6 +170,75 @@ def expect_blocked(page, canary) -> None:
     if canary.hits != before:
         raise AssertionError("Proxy failure reached the direct origin")
 
+def gather_webrtc(page, probe, target: str, *, keep_open: bool = False) -> dict:
+    page.bring_to_front()
+    scheme = 'turns' if target == TLS_HOST else 'turn'
+    servers = [
+        {'urls': f'stun:{probe.host}:{probe.udp_port}'},
+        {'urls': [f'turn:{probe.host}:{probe.udp_port}?transport=udp',
+                  f'{scheme}:{target}:{probe.tcp_port}?transport=tcp'],
+         'username': 'smoke', 'credential': 'smoke'},
+    ]
+    return page.evaluate('''async ([iceServers, keepOpen]) => {
+      const pc = new RTCPeerConnection({iceServers});
+      const candidates = [], errors = [];
+      let timeout;
+      try {
+        const done = new Promise(resolve => {
+          pc.onicecandidate = ({candidate: c}) => {
+            if (!c) return resolve();
+            candidates.push([c.type, c.address, c.relatedAddress]);
+          };
+          pc.onicecandidateerror = e => errors.push([e.errorCode, e.address]);
+          timeout = setTimeout(resolve, 3500);
+        });
+        pc.createDataChannel('probe');
+        await pc.setLocalDescription(await pc.createOffer());
+        await done;
+        if (keepOpen) window.activeRtcProbe = pc;
+        return {candidates, errors, state: pc.iceGatheringState};
+      } finally {
+        clearTimeout(timeout);
+        if (window.activeRtcProbe !== pc) pc.close();
+      }
+    }''', [servers, keep_open])
+
+
+def check_direct_rtc(page, probe) -> None:
+    before = probe.udp_hits, probe.direct_tcp
+    result = gather_webrtc(page, probe, probe.host)
+    if probe.udp_hits <= before[0] or probe.direct_tcp <= before[1]:
+        raise AssertionError(f'No direct control traffic: UDP={probe.udp_hits - before[0]}, '
+                             f'TCP={probe.direct_tcp - before[1]}, ICE={result["state"]}')
+    print('PASS: unproxied WebRTC reaches both local UDP and TCP canaries', flush=True)
+
+
+def check_proxy_rtc(page, probe, server, marker: str | None, target: str) -> None:
+    before = probe.udp_hits, probe.direct_tcp
+    offset, rejections = len(probe.allocations), server.rejections
+    result = gather_webrtc(page, probe, target)
+    if (probe.udp_hits, probe.direct_tcp) != before:
+        raise AssertionError('Proxied WebRTC reached a direct UDP or TCP canary')
+    allocated = set(probe.allocations[offset:])
+    candidates = result['candidates']
+    hidden = (None, '', '0.0.0.0', '::')
+    if any(addr and addr.strip('[]') not in hidden for _, addr in result['errors']):
+        raise AssertionError('ICE error exposed a local address')
+    if marker is None:
+        if server.rejections <= rejections or allocated or candidates:
+            raise AssertionError('WebRTC did not fail closed on rejected proxy credentials')
+        print('PASS: live SOCKS5 credential change rejects TURN without direct fallback', flush=True)
+        return
+    if allocated != {(marker, target)} or not candidates:
+        raise AssertionError(f'TURN failed: expected {marker}, allocations={len(allocated)}, '
+                             f'ICE={result["state"]}, errors={[e[0] for e in result["errors"]]}')
+    if any(kind != 'relay' or addr != RELAY_IP or related not in (*hidden, MAPPED_IP)
+           for kind, addr, related in candidates):
+        raise AssertionError('Non-relay or unexpected address in proxied ICE candidates')
+    print(f'PASS: WebRTC {marker} TURN over {"TLS" if target == TLS_HOST else "TCP"}, '
+          'relay candidate only, no direct UDP/TCP', flush=True)
+
+
 def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
     # One physical endpoint, two accounts. Include URI delimiters, UTF-8,
     # a literal plus and the RFC 1929 limit of 255 bytes per field.
@@ -185,57 +255,84 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
         wrong = uri(user_a, 'incorrect')
         name_a, name_b = 'AuthAlpha', 'AuthBeta'
         netlog = Path(udd) / 'smoke-net-log.json'
-        ctx = launch(pw, brave_exe, udd, netlog=netlog, spki=server.spki)
-        baseline = canary.hits
-        try:
-            settings = ctx.pages[0]
-            open_settings(settings)
-            add_container(settings, name_a, good_a)
-            add_container(settings, name_b, good_b)
-            a = cli_open(ctx, brave_exe, udd, name_a, canary.url)
-            b = cli_open(ctx, brave_exe, udd, name_b, canary.url)
-            check_tab(ctx, a, window_id(ctx, settings), 'AUTH_ALPHA')
-            check_tab(ctx, b, window_id(ctx, settings), 'AUTH_BETA')
-            print('PASS: two RFC 1929 accounts on one endpoint, escaping, UTF-8, 255 bytes', flush=True)
-            a.goto(f'https://{TLS_HOST}/probe'); body_has(a, 'AUTH_ALPHA')
-            b.goto(f'https://{TLS_HOST}/probe'); body_has(b, 'AUTH_BETA')
-            print('PASS: HTTPS with SOCKS-side hostname resolution for both accounts', flush=True)
-            a.goto(canary.url); b.goto(canary.url)
-            open_edit(settings, name_a)
-            dialog, _, field, save = dlg_parts(settings)
-            expect(field).to_have_value(displayed(good_a))
-            capture_settings(settings, 'saved-socks-auth')
-            save.click(); expect(dialog).to_have_count(0)
-            a.reload(); body_has(a, 'AUTH_ALPHA')
+        with rtc_probe(server) as p:
+            ctx = launch(pw, brave_exe, udd, netlog=netlog, spki=server.spki)
+            baseline = canary.hits
+            try:
+                settings = ctx.pages[0]
+                open_settings(settings)
+                add_container(settings, name_a, good_a)
+                add_container(settings, name_b, good_b)
+                a = cli_open(ctx, brave_exe, udd, name_a, canary.url)
+                b = cli_open(ctx, brave_exe, udd, name_b, canary.url)
+                check_tab(ctx, a, window_id(ctx, settings), 'AUTH_ALPHA')
+                check_tab(ctx, b, window_id(ctx, settings), 'AUTH_BETA')
+                print('PASS: two RFC 1929 accounts on one endpoint, escaping, UTF-8, 255 bytes', flush=True)
 
-            edit_proxy(settings, name_a, good_a, wrong)
-            rejects = server.rejections
-            expect_blocked(a, canary)
-            # A second attempt now leaves an isolated network error document
-            # via about:blank. It must still be in the same container.
-            expect_blocked(a, canary)
-            if server.rejections <= rejects:
-                raise AssertionError('The proxy never rejected the wrong password')
-            b.reload(); body_has(b, 'AUTH_BETA')
-            edit_proxy(settings, name_a, wrong, good_a)
-            a.goto(canary.url); body_has(a, 'AUTH_ALPHA')
-            print('PASS: password-only rotation, rejection without DIRECT, recovery, sibling unaffected', flush=True)
-            for mode in ('downgrade', 'bad_version', 'truncated'):
-                server.mode = mode
-                attempts = server.attempts
+                control = ctx.new_page()
+                try:
+                    control.goto(f'http://127.0.0.1:{canary.port}/rtc')
+                    check_direct_rtc(control, p)
+                finally:
+                    control.close()
+                check_proxy_rtc(a, p, server, 'AUTH_ALPHA', p.host)
+                check_proxy_rtc(b, p, server, 'AUTH_BETA', RTC_RELAY_HOST)
+                check_proxy_rtc(a, p, server, 'AUTH_ALPHA', TLS_HOST)
+
+                a.goto(f'https://{TLS_HOST}/probe'); body_has(a, 'AUTH_ALPHA')
+                b.goto(f'https://{TLS_HOST}/probe'); body_has(b, 'AUTH_BETA')
+                print('PASS: HTTPS with SOCKS-side hostname resolution for both accounts', flush=True)
+                a.goto(canary.url); b.goto(canary.url)
+                open_edit(settings, name_a)
+                dialog, _, field, save = dlg_parts(settings)
+                expect(field).to_have_value(displayed(good_a))
+                capture_settings(settings, 'saved-socks-auth')
+                save.click(); expect(dialog).to_have_count(0)
+                a.reload(); body_has(a, 'AUTH_ALPHA')
+
+                # Leave a genuine TURN allocation running while rotating the
+                # password. The original TCP tunnel must close before PC.close().
+                count = len(p.closures)
+                active = gather_webrtc(a, p, p.host, keep_open=True)
+                try:
+                    tunnels = p.closures[count:]
+                    if not active['candidates'] or not tunnels or any(t.is_set() for t in tunnels):
+                        raise AssertionError('No live TURN tunnel for the proxy-change check')
+                    edit_proxy(settings, name_a, good_a, wrong)
+                    if not all(t.wait(4) for t in tunnels):
+                        raise AssertionError('Old authenticated TURN tunnel survived proxy change')
+                finally:
+                    a.evaluate('() => { window.activeRtcProbe.close(); delete window.activeRtcProbe; }')
+                print('PASS: existing WebRTC tunnels closed on proxy change', flush=True)
+                check_proxy_rtc(a, p, server, None, p.host)
+                rejects = server.rejections
                 expect_blocked(a, canary)
-                if server.attempts <= attempts:
-                    raise AssertionError(f'No SOCKS exchange for {mode}')
-                server.mode = 'normal'
+                # A second attempt now leaves an isolated network error document
+                # via about:blank. It must still be in the same container.
+                expect_blocked(a, canary)
+                if server.rejections <= rejects:
+                    raise AssertionError('The proxy never rejected the wrong password')
+                b.reload(); body_has(b, 'AUTH_BETA')
+
+                edit_proxy(settings, name_a, wrong, good_a)
                 a.goto(canary.url); body_has(a, 'AUTH_ALPHA')
-            if server.protocol_errors or canary.hits != baseline:
-                raise AssertionError('Invalid SOCKS negotiation or direct access')
-            print('PASS: no anonymous downgrade, bad version, truncated response', flush=True)
-            a.goto(canary.url + '#authA'); b.goto(canary.url + '#authB')
-            for pg in list(ctx.pages):
-                if pg not in (a, b): pg.close()
-        finally:
-            ctx.close()
+                print('PASS: password-only rotation, rejection without DIRECT, recovery, sibling unaffected', flush=True)
+                for mode in ('downgrade', 'bad_version', 'truncated'):
+                    server.mode = mode
+                    attempts = server.attempts
+                    expect_blocked(a, canary)
+                    if server.attempts <= attempts:
+                        raise AssertionError(f'No SOCKS exchange for {mode}')
+                    server.mode = 'normal'
+                    a.goto(canary.url); body_has(a, 'AUTH_ALPHA')
+                if server.protocol_errors or canary.hits != baseline:
+                    raise AssertionError('Invalid SOCKS negotiation or direct access')
+                print('PASS: no anonymous downgrade, bad version, truncated response', flush=True)
+                a.goto(canary.url + '#authA'); b.goto(canary.url + '#authB')
+                for pg in list(ctx.pages):
+                    if pg not in (a, b): pg.close()
+            finally:
+                ctx.close()
 
         prefs_path = Path(udd) / 'Default' / 'Preferences'
         prefs = json.loads(prefs_path.read_text(encoding='utf-8'))
@@ -258,6 +355,9 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
             edit_proxy(settings, name_b, good_b, '')
             b.reload(); body_has(b, 'DIRECT')
+            with rtc_probe(server) as p:
+                check_direct_rtc(b, p)
+                check_proxy_rtc(a, p, server, 'AUTH_ALPHA', p.host)
             a.reload(); body_has(a, 'AUTH_ALPHA')
             if canary.hits != baseline + 1:
                 raise AssertionError('Unexpected direct access after restart or removal')
@@ -273,6 +373,14 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
         if not network_events or user_a in network_events or 'alpha-secret' in network_events:
             raise AssertionError('Network log missing or contains credentials')
         print('PASS: no test credentials in the default network log', flush=True)
+        log = json.loads(network_events)
+        resolver_events = {code for name, code in log['constants']['logEventTypes'].items()
+                           if name.startswith(('HOST_RESOLVER_', 'DNS_TRANSACTION'))}
+        if not resolver_events or any(event['type'] in resolver_events and
+                                      RTC_RELAY_HOST in json.dumps(event.get('params'))
+                                      for event in log['events']):
+            raise AssertionError('Could not verify proxy-only DNS for the TURN hostname')
+        print('PASS: TURN hostname reached SOCKS without a local DNS lookup', flush=True)
 
         # Simulate a copied DPAPI blob in this disposable test profile.
         prefs = json.loads(prefs_path.read_text(encoding='utf-8'))

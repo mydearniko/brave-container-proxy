@@ -166,10 +166,12 @@ jobs:
             throw 'Not a trusted Windows build from this repository'
           }
           if ($env:PACKAGE_ONLY -eq 'true') {
-            $patch = "repos/$env:GITHUB_REPOSITORY/contents/brave.patch?ref="
-            $builtPatch = gh api "$patch$($run.head_sha)" --jq '.sha'
-            $currentPatch = gh api "$patch$env:GITHUB_SHA" --jq '.sha'
-            if (!$builtPatch -or $builtPatch -ne $currentPatch) { throw 'Checkpoint has a different patch' }
+            foreach ($name in 'brave.patch', 'chromium.patch') {
+              $patch = "repos/$env:GITHUB_REPOSITORY/contents/${name}?ref="
+              $builtPatch = gh api "$patch$($run.head_sha)" --jq '.sha'
+              $currentPatch = gh api "$patch$env:GITHUB_SHA" --jq '.sha'
+              if (!$builtPatch -or $builtPatch -ne $currentPatch) { throw "Checkpoint has a different $name" }
+            }
           }
 
       - name: Download previous compiler state
@@ -209,7 +211,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.SNAPSHOT }}
-          key: brave-win-ae3cd857c10b-v1-${{ hashFiles('brave.patch', 'build.ps1') }}
+          key: brave-win-ae3cd857c10b-v1-${{ hashFiles('brave.patch', 'chromium.patch', 'build.ps1') }}
           restore-keys: brave-win-ae3cd857c10b-v1-
 
       - name: Identify missing objects from interrupted workers
@@ -281,10 +283,12 @@ jobs:
             }
             if (!$sha) { $sha = $run.head_sha }
             if ($sha -ne $run.head_sha) {
-              $patch = "repos/$env:GITHUB_REPOSITORY/contents/brave.patch?ref="
-              $repairPatch = gh api "$patch$($run.head_sha)" --jq '.sha'
-              $currentPatch = gh api "$patch$env:GITHUB_SHA" --jq '.sha'
-              if (!$repairPatch -or $repairPatch -ne $currentPatch) { throw 'Repair objects use a different patch' }
+              foreach ($name in 'brave.patch', 'chromium.patch') {
+                $patch = "repos/$env:GITHUB_REPOSITORY/contents/${name}?ref="
+                $repairPatch = gh api "$patch$($run.head_sha)" --jq '.sha'
+                $currentPatch = gh api "$patch$env:GITHUB_SHA" --jq '.sha'
+                if (!$repairPatch -or $repairPatch -ne $currentPatch) { throw "Repair objects use a different $name" }
+              }
             }
             if ($run.status -ne 'completed') {
               # Interrupted workers may have usable partial archives; check artifacts even after failure.
@@ -438,7 +442,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.SNAPSHOT }}
-          key: brave-win-ae3cd857c10b-v1-${{ hashFiles('brave.patch', 'build.ps1') }}
+          key: brave-win-ae3cd857c10b-v1-${{ hashFiles('brave.patch', 'chromium.patch', 'build.ps1') }}
 
       - name: Transfer build products after interruption
         if: ${{ failure() && steps.compile.outcome == 'failure' && steps.save.outcome == 'success' }}

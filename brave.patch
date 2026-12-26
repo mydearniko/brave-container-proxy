@@ -2329,10 +2329,10 @@ index 000000000..d4c9f66f7
 +}  // namespace brave
 diff --git a/browser/net/storage_partition_proxy_context.cc b/browser/net/storage_partition_proxy_context.cc
 new file mode 100644
-index 000000000..39e59b04d
+index 000000000..a0be64ee3
 --- /dev/null
 +++ b/browser/net/storage_partition_proxy_context.cc
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,158 @@
 +/* Copyright (c) 2026 The Brave Authors. All rights reserved.
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -2343,6 +2343,7 @@ index 000000000..39e59b04d
 +#include <utility>
 +
 +#include "base/functional/bind.h"
++#include "brave/net/proxy_resolution/container_proxy_policy.h"
 +#include "net/proxy_resolution/proxy_config.h"
 +
 +namespace brave {
@@ -2464,6 +2465,17 @@ index 000000000..39e59b04d
 +  if (!UsesInheritedConfig()) {
 +    return owner_->overrides_.at(partition_config_).config;
 +  }
++  // Mandatory routing still wins for ordinary requests. It must not turn a
++  // configured container into an unprotected WebRTC context, even while the
++  // inherited proxy settings are pending.
++  const auto it = owner_->overrides_.find(partition_config_);
++  if (it != owner_->overrides_.end() && it->second.from_container_prefs) {
++    if (inherited_config_) {
++      return net::ProxyConfigWithAnnotation(
++          inherited_config_->value(), kUnavailableContainerProxyAnnotation);
++    }
++    return BlockedContainerProxyConfig();
++  }
 +  if (inherited_config_ || !last_config_) {
 +    return inherited_config_;
 +  }
@@ -2481,10 +2493,10 @@ index 000000000..39e59b04d
 +}  // namespace brave
 diff --git a/browser/net/storage_partition_proxy_service.cc b/browser/net/storage_partition_proxy_service.cc
 new file mode 100644
-index 000000000..d4b05327c
+index 000000000..cb98eb20c
 --- /dev/null
 +++ b/browser/net/storage_partition_proxy_service.cc
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,273 @@
 +// Copyright (c) 2026 The Brave Authors. All rights reserved.
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -2502,12 +2514,12 @@ index 000000000..d4b05327c
 +#include "base/values.h"
 +#include "brave/browser/net/storage_partition_proxy_context.h"
 +#include "brave/components/containers/buildflags/buildflags.h"
++#include "brave/net/proxy_resolution/container_proxy_policy.h"
 +#include "components/prefs/pref_service.h"
 +#include "components/proxy_config/proxy_config_pref_names.h"
 +#include "net/base/proxy_server.h"
 +#include "net/proxy_resolution/proxy_config.h"
 +#include "net/proxy_resolution/proxy_config_with_annotation.h"
-+#include "net/traffic_annotation/network_traffic_annotation.h"
 +#include "services/network/public/mojom/network_context.mojom.h"
 +
 +#if BUILDFLAG(ENABLE_CONTAINERS)
@@ -2519,39 +2531,7 @@ index 000000000..d4b05327c
 +
 +namespace brave {
 +
-+namespace {
-+
-+constexpr const char* kProxyPrefs[] = {
-+    proxy_config::prefs::kProxy,
-+    proxy_config::prefs::kProxyOverrideRules,
-+};
-+
-+#if BUILDFLAG(ENABLE_CONTAINERS)
-+// Traffic annotation for fixed proxies configured by the user per container.
-+constexpr net::NetworkTrafficAnnotationTag kUserProxyTrafficAnnotation =
-+    net::DefineNetworkTrafficAnnotation("brave_container_user_proxy", R"(
-+      semantics {
-+        sender: "Brave Containers"
-+        description:
-+          "Creates a proxy configuration based on settings received from the "
-+          "user."
-+        trigger:
-+          "On startup, or on any change of container proxy settings."
-+        data:
-+          "Proxy configurations."
-+        destination: OTHER
-+        destination_other:
-+          "The proxy server specified in the configuration."
-+      }
-+      policy {
-+        cookies_allowed: NO
-+        setting:
-+          "Users can configure a proxy for each container in Brave settings."
-+        policy_exception_justification:
-+          "Per-container proxy settings are configured explicitly by the user."
-+      })");
-+
-+net::ProxyConfigWithAnnotation BlockedProxyConfig() {
++net::ProxyConfigWithAnnotation BlockedContainerProxyConfig() {
 +  net::ProxyConfig blocked;
 +  blocked.proxy_rules().type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
 +  const auto blocked_proxy = net::ProxyServer::FromSchemeHostAndPort(
@@ -2560,14 +2540,23 @@ index 000000000..d4b05327c
 +  CHECK(blocked_proxy.is_valid());
 +  blocked.proxy_rules().single_proxies.SetSingleProxyServer(blocked_proxy);
 +  blocked.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
-+  return net::ProxyConfigWithAnnotation(blocked, kUserProxyTrafficAnnotation);
++  return net::ProxyConfigWithAnnotation(blocked,
++                                        kUnavailableContainerProxyAnnotation);
 +}
 +
++namespace {
++
++constexpr const char* kProxyPrefs[] = {
++    proxy_config::prefs::kProxy,
++    proxy_config::prefs::kProxyOverrideRules,
++};
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
 +net::ProxyConfigWithAnnotation ContainerProxyConfig(std::string_view id,
 +                                                    const base::Value& value) {
 +  auto proxy = containers::ReadContainerProxy(id, value);
 +  if (!proxy.is_valid()) {
-+    return BlockedProxyConfig();
++    return BlockedContainerProxyConfig();
 +  }
 +  // Use the typed proxy end-to-end: delimiters in decoded credentials must
 +  // never turn into bypass, proxy-list or fallback rules.
@@ -3648,10 +3637,10 @@ index 000000000..a6e0bdc77
 +}  // namespace brave
 diff --git a/browser/net/storage_partition_proxy_context.h b/browser/net/storage_partition_proxy_context.h
 new file mode 100644
-index 000000000..9daefaccb
+index 000000000..56d67e7a2
 --- /dev/null
 +++ b/browser/net/storage_partition_proxy_context.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,69 @@
 +/* Copyright (c) 2026 The Brave Authors. All rights reserved.
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -3674,6 +3663,8 @@ index 000000000..9daefaccb
 +#include "services/network/public/mojom/proxy_config_with_annotation.mojom.h"
 +
 +namespace brave {
++
++net::ProxyConfigWithAnnotation BlockedContainerProxyConfig();
 +
 +// Relays profile proxy updates and applies overrides for one NetworkContext.
 +class StoragePartitionProxyService::Context
@@ -4248,3 +4239,89 @@ index 000000000..db7fd1644
 +}
 +
 +}  // namespace network::url_loader_util
+diff --git a/net/proxy_resolution/container_proxy_policy.h b/net/proxy_resolution/container_proxy_policy.h
+new file mode 100644
+index 000000000..b6f2d8702
+--- /dev/null
++++ b/net/proxy_resolution/container_proxy_policy.h
+@@ -0,0 +1,80 @@
++// Copyright (c) 2026 The Brave Authors. All rights reserved.
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef BRAVE_NET_PROXY_RESOLUTION_CONTAINER_PROXY_POLICY_H_
++#define BRAVE_NET_PROXY_RESOLUTION_CONTAINER_PROXY_POLICY_H_
++
++#include "base/memory/ref_counted.h"
++#include "net/base/proxy_chain.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++
++namespace brave {
++
++// The browser supplies the configuration and its source together, both at
++// startup and on updates. Never infer container ownership from proxy URLs.
++inline constexpr auto kUserProxyTrafficAnnotation =
++    net::DefineNetworkTrafficAnnotation("brave_container_user_proxy", R"(
++      semantics {
++        sender: "Brave Containers"
++        description:
++          "Creates a proxy configuration based on settings received from the "
++          "user."
++        trigger:
++          "On startup, or on any change of container proxy settings."
++        data:
++          "Proxy configurations."
++        destination: OTHER
++        destination_other:
++          "The proxy server specified in the configuration."
++      }
++      policy {
++        cookies_allowed: NO
++        setting:
++          "Users can configure a proxy for each container in Brave settings."
++        policy_exception_justification:
++          "Per-container proxy settings are configured explicitly by the user."
++      })");
++
++inline constexpr auto kUnavailableContainerProxyAnnotation =
++    net::DefineNetworkTrafficAnnotation("brave_container_proxy_unavailable", R"(
++      semantics {
++        sender: "Brave Containers"
++        description: "Blocks WebRTC if the requested proxy cannot be used."
++        trigger: "Container settings are unreadable or overridden by policy."
++        data: "Proxy configurations."
++        destination: OTHER
++        destination_other: "Mandatory routing if available, otherwise blocked."
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Container proxy settings cannot override mandatory routing."
++        policy_exception_justification: "The inherited policy takes precedence."
++      })");
++
++// Null means normal Chromium routing. An invalid chain blocks all P2P. Share
++// one immutable snapshot per partition, not a credential copy per socket.
++using WebRtcProxy = scoped_refptr<const base::RefCountedData<net::ProxyChain>>;
++
++inline WebRtcProxy WebRtcProxyForConfig(
++    const net::ProxyConfigWithAnnotation& config) {
++  if (config.traffic_annotation() == kUserProxyTrafficAnnotation) {
++    const auto& rules = config.value().proxy_rules();
++    if (rules.type == net::ProxyConfig::ProxyRules::Type::PROXY_LIST &&
++        rules.single_proxies.size() == 1 &&
++        rules.single_proxies.First().is_single_proxy()) {
++      return base::MakeRefCounted<base::RefCountedData<net::ProxyChain>>(
++          rules.single_proxies.First());
++    }
++  } else if (config.traffic_annotation() !=
++             kUnavailableContainerProxyAnnotation) {
++    return nullptr;
++  }
++  return base::MakeRefCounted<base::RefCountedData<net::ProxyChain>>();
++}
++
++}  // namespace brave
++
++#endif  // BRAVE_NET_PROXY_RESOLUTION_CONTAINER_PROXY_POLICY_H_

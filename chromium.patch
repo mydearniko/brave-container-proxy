@@ -1,0 +1,394 @@
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index f3a13f5e4..fe2ea7f2e 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -3195,6 +3195,19 @@ void NetworkContext::PreconnectSockets(
+ }
+ 
+ #if BUILDFLAG(IS_P2P_ENABLED)
++void NetworkContext::OnWebRtcProxyChanged(
++    const net::ProxyConfigWithAnnotation& config) {
++  auto proxy = brave::WebRtcProxyForConfig(config);
++  if (!webrtc_proxy_ && !proxy) {
++    return;
++  }
++  // Retire old sockets, pending DNS lookups and interface probes together,
++  // before the resolver can retry requests under a new configuration. Blink's
++  // P2PSocketDispatcher automatically reconnects on manager disconnect.
++  socket_managers_.clear();
++  webrtc_proxy_ = std::move(proxy);
++}
++
+ void NetworkContext::CreateP2PSocketManager(
+     const net::NetworkAnonymizationKey& network_anonymization_key,
+     mojo::PendingRemote<mojom::P2PTrustedSocketManagerClient> client,
+@@ -3207,7 +3220,7 @@ void NetworkContext::CreateP2PSocketManager(
+           std::move(trusted_socket_manager), std::move(socket_manager_receiver),
+           base::BindRepeating(&NetworkContext::DestroySocketManager,
+                               base::Unretained(this)),
+-          url_request_context_);
++          url_request_context_, webrtc_proxy_);
+   socket_managers_[socket_manager.get()] = std::move(socket_manager);
+ }
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+@@ -3653,10 +3666,15 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+     params_->initial_proxy_config =
+         net::ProxyConfigWithAnnotation::CreateDirect();
+   }
+-  builder.set_proxy_config_service(std::make_unique<ProxyConfigServiceMojo>(
++  auto proxy_config_service = std::make_unique<ProxyConfigServiceMojo>(
+       std::move(params_->proxy_config_client_receiver),
+       std::move(params_->initial_proxy_config),
+-      std::move(params_->proxy_config_poller_client)));
++      std::move(params_->proxy_config_poller_client));
++#if BUILDFLAG(IS_P2P_ENABLED)
++  proxy_config_service->SetBeforeConfigChangeCallback(base::BindRepeating(
++      &NetworkContext::OnWebRtcProxyChanged, weak_factory_.GetWeakPtr()));
++#endif
++  builder.set_proxy_config_service(std::move(proxy_config_service));
+   builder.set_pac_quick_check_enabled(params_->pac_quick_check_enabled);
+ 
+   std::unique_ptr<PrefService> pref_service;
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+index ad423e080..c6d43743a 100644
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -28,6 +28,7 @@
+ #include "base/time/time.h"
+ #include "base/types/pass_key.h"
+ #include "base/unguessable_token.h"
++#include "brave/net/proxy_resolution/container_proxy_policy.h"
+ #include "build/build_config.h"
+ #include "components/variations/variations.mojom.h"
+ #include "mojo/public/cpp/base/big_buffer.h"
+@@ -1015,6 +1016,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   GURL GetHSTSRedirectForPreconnect(const GURL& original_url);
+ 
+ #if BUILDFLAG(IS_P2P_ENABLED)
++  void OnWebRtcProxyChanged(const net::ProxyConfigWithAnnotation& config);
+   void DestroySocketManager(P2PSocketManager* socket_manager);
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+ 
+@@ -1227,6 +1229,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   uint32_t max_loaders_per_process_ = kMaxOutstandingRequestsPerProcess;
+ 
+ #if BUILDFLAG(IS_P2P_ENABLED)
++  brave::WebRtcProxy webrtc_proxy_;
+   base::flat_map<P2PSocketManager*, std::unique_ptr<P2PSocketManager>>
+       socket_managers_;
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
+index ecebfc379..c0db5bd70 100644
+--- a/services/network/p2p/socket_manager.cc
++++ b/services/network/p2p/socket_manager.cc
+@@ -173,10 +173,12 @@ P2PSocketManager::P2PSocketManager(
+         trusted_socket_manager_receiver,
+     mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver,
+     DeleteCallback delete_callback,
+-    net::URLRequestContext* url_request_context)
++    net::URLRequestContext* url_request_context,
++    brave::WebRtcProxy webrtc_proxy)
+     : delete_callback_(std::move(delete_callback)),
+       url_request_context_(url_request_context),
+       network_anonymization_key_(network_anonymization_key),
++      webrtc_proxy_(std::move(webrtc_proxy)),
+       network_list_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
+           {base::MayBlock(), base::TaskPriority::USER_VISIBLE})),
+       trusted_socket_manager_client_(std::move(trusted_socket_manager_client)),
+@@ -223,6 +225,21 @@ void P2PSocketManager::OnNetworkChanged(
+     return;
+   }
+ 
++  if (webrtc_proxy_) {
++    // ICE needs a network per address family to start TURN gathering. Publish
++    // wildcard routes only: never enumerate real NICs or probe default routes.
++    net::NetworkInterfaceList routes;
++    routes.reserve(2);
++    for (const auto& address :
++         {net::IPAddress::IPv4AllZeros(), net::IPAddress::IPv6AllZeros()}) {
++      routes.emplace_back("proxy", "proxy", 0,
++                          net::NetworkChangeNotifier::CONNECTION_UNKNOWN,
++                          address, 0, net::IP_ADDRESS_ATTRIBUTE_NONE);
++    }
++    SendNetworkList(routes, {}, {});
++    return;
++  }
++
+   // Notify the renderer about changes to list of network interfaces.
+   network_list_task_runner_->PostTaskAndReplyWithResult(
+       FROM_HERE, base::BindOnce(&P2PSocketManager::DoGetNetworkList),
+@@ -406,6 +423,12 @@ void P2PSocketManager::GetHostAddress(
+     std::optional<net::AddressFamily> address_family,
+     bool enable_mdns,
+     mojom::P2PSocketManager::GetHostAddressCallback callback) {
++  if (webrtc_proxy_) {
++    // TURN TCP/TLS retries with the hostname on lookup failure, letting the
++    // proxy resolve it. Never send ICE hostnames to local DNS or mDNS.
++    std::move(callback).Run(net::IPAddressList());
++    return;
++  }
+   if (dns_requests_.size() >= kMaxSimultaneousDnsRequests) {
+     LOG(WARNING) << "Too many concurrent DNS requests";
+     std::move(callback).Run(net::IPAddressList());
+@@ -436,6 +459,11 @@ void P2PSocketManager::CreateSocket(
+     return;
+   }
+ 
++  if (webrtc_proxy_ &&
++      (type == P2P_SOCKET_UDP || !webrtc_proxy_->data.IsValid())) {
++    return;
++  }
++
+   if (base::FeatureList::IsEnabled(kEnforceP2PSocketPortRestrictions)) {
+     // When creating UDP sockets, the renderer initially passes port 0.
+     // Port 0 is normally restricted, so we skip validation when type is UDP
+@@ -453,7 +481,7 @@ void P2PSocketManager::CreateSocket(
+   if (!proxy_resolving_socket_factory_) {
+     proxy_resolving_socket_factory_ =
+         std::make_unique<ProxyResolvingClientSocketFactory>(
+-            url_request_context_);
++            url_request_context_, webrtc_proxy_);
+   }
+   if (sockets_.size() > kMaxSimultaneousSockets) {
+     LOG(ERROR) << "Too many sockets created";
+diff --git a/services/network/p2p/socket_manager.h b/services/network/p2p/socket_manager.h
+index c852699a8..b68fdc67d 100644
+--- a/services/network/p2p/socket_manager.h
++++ b/services/network/p2p/socket_manager.h
+@@ -22,6 +22,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "brave/net/proxy_resolution/container_proxy_policy.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+@@ -80,7 +81,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
+           trusted_socket_manager_receiver,
+       mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver,
+       DeleteCallback delete_callback,
+-      net::URLRequestContext* url_request_context);
++      net::URLRequestContext* url_request_context,
++      brave::WebRtcProxy webrtc_proxy = nullptr);
+ 
+   P2PSocketManager(const P2PSocketManager&) = delete;
+   P2PSocketManager& operator=(const P2PSocketManager&) = delete;
+@@ -156,6 +158,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
+   DeleteCallback delete_callback_;
+   raw_ptr<net::URLRequestContext> url_request_context_;
+   const net::NetworkAnonymizationKey network_anonymization_key_;
++  const brave::WebRtcProxy webrtc_proxy_;
+ 
+   std::unique_ptr<ProxyResolvingClientSocketFactory>
+       proxy_resolving_socket_factory_;
+diff --git a/services/network/proxy_config_service_mojo.cc b/services/network/proxy_config_service_mojo.cc
+index e967ba3eb..602732978 100644
+--- a/services/network/proxy_config_service_mojo.cc
++++ b/services/network/proxy_config_service_mojo.cc
+@@ -47,12 +47,25 @@ ProxyConfigServiceMojo::ProxyConfigServiceMojo(
+ 
+ ProxyConfigServiceMojo::~ProxyConfigServiceMojo() {}
+ 
++void ProxyConfigServiceMojo::SetBeforeConfigChangeCallback(
++    ConfigChangeCallback callback) {
++  before_config_change_ = std::move(callback);
++  if (!config_pending_) {
++    before_config_change_.Run(config_);
++  }
++}
++
+ void ProxyConfigServiceMojo::OnProxyConfigUpdated(
+     const net::ProxyConfigWithAnnotation& proxy_config) {
+-  // Do nothing if the proxy configuration is unchanged.
+-  if (!config_pending_ && config_.value().Equals(proxy_config.value()))
++  // An inherited and a container proxy may have the same endpoint but
++  // different WebRTC policies.
++  if (!config_pending_ && config_.value().Equals(proxy_config.value()) &&
++      config_.traffic_annotation() == proxy_config.traffic_annotation()) {
+     return;
+-
++  }
++  if (before_config_change_) {
++    before_config_change_.Run(proxy_config);
++  }
+   config_pending_ = false;
+   config_ = proxy_config;
+ 
+diff --git a/services/network/proxy_config_service_mojo.h b/services/network/proxy_config_service_mojo.h
+index 7e3040a3a..f1ff10ce6 100644
+--- a/services/network/proxy_config_service_mojo.h
++++ b/services/network/proxy_config_service_mojo.h
+@@ -8,6 +8,7 @@
+ #include <optional>
+ 
+ #include "base/component_export.h"
++#include "base/functional/callback.h"
+ #include "base/observer_list.h"
+ #include "base/time/time.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+@@ -49,6 +50,12 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyConfigServiceMojo
+ 
+   ~ProxyConfigServiceMojo() override;
+ 
++  using ConfigChangeCallback =
++      base::RepeatingCallback<void(const net::ProxyConfigWithAnnotation&)>;
++  // Delivers the initial config immediately if available, then each new
++  // config before observers can restart outstanding proxy resolutions.
++  void SetBeforeConfigChangeCallback(ConfigChangeCallback callback);
++
+   // net::ProxyConfigService implementation:
+   void AddObserver(Observer* observer) override;
+   void RemoveObserver(Observer* observer) override;
+@@ -84,6 +91,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyConfigServiceMojo
+   // without requiring an extra `is_null()` branch on the hot path.
+   base::TimeTicks next_poll_time_ = base::TimeTicks::Min();
+ 
++  ConfigChangeCallback before_config_change_;
+   net::ProxyConfigWithAnnotation config_;
+   bool config_pending_ = true;
+ 
+diff --git a/services/network/proxy_resolving_client_socket.cc b/services/network/proxy_resolving_client_socket.cc
+index 3009dadd9..4716a64e7 100644
+--- a/services/network/proxy_resolving_client_socket.cc
++++ b/services/network/proxy_resolving_client_socket.cc
+@@ -44,13 +44,15 @@ ProxyResolvingClientSocket::ProxyResolvingClientSocket(
+     const GURL& url,
+     const net::NetworkAnonymizationKey& network_anonymization_key,
+     bool use_tls,
+-    const net::ConnectJobFactory* connect_job_factory)
++    const net::ConnectJobFactory* connect_job_factory,
++    brave::WebRtcProxy webrtc_proxy)
+     : network_session_(network_session),
+       common_connect_job_params_(common_connect_job_params),
+       connect_job_factory_(connect_job_factory),
+       url_(url),
+       network_anonymization_key_(network_anonymization_key),
+       use_tls_(use_tls),
++      webrtc_proxy_(std::move(webrtc_proxy)),
+       net_log_(net::NetLogWithSource::Make(network_session_->net_log(),
+                                            net::NetLogSourceType::SOCKET)),
+       next_state_(STATE_NONE) {
+@@ -161,6 +163,15 @@ int ProxyResolvingClientSocket::GetPeerAddress(net::IPEndPoint* address) const {
+ 
+ int ProxyResolvingClientSocket::GetLocalAddress(
+     net::IPEndPoint* address) const {
++  if (socket_ && webrtc_proxy_) {
++    // The local endpoint of the tunnel is not an ICE candidate. Keep it out
++    // of both candidate events and TURN allocation errors.
++    *address = net::IPEndPoint(url_.host().starts_with('[')
++                                   ? net::IPAddress::IPv6AllZeros()
++                                   : net::IPAddress::IPv4AllZeros(),
++                               0);
++    return net::OK;
++  }
+   if (socket_)
+     return socket_->GetLocalAddress(address);
+   return net::ERR_SOCKET_NOT_CONNECTED;
+@@ -274,6 +285,11 @@ int ProxyResolvingClientSocket::DoProxyResolveComplete(int result) {
+ 
+ int ProxyResolvingClientSocket::DoInitConnection() {
+   DCHECK(!socket_);
++  // Check every connection attempt, including fallback after a failed proxy.
++  if (webrtc_proxy_ && (proxy_info_.is_direct() ||
++                        proxy_info_.proxy_chain() != webrtc_proxy_->data)) {
++    return net::ERR_NO_SUPPORTED_PROXIES;
++  }
+   // QUIC proxies are currently not supported.
+   DCHECK(proxy_info_.is_direct() ||
+          !proxy_info_.proxy_chain().Last().is_quic());
+diff --git a/services/network/proxy_resolving_client_socket.h b/services/network/proxy_resolving_client_socket.h
+index ddd1eb42a..d033d99c5 100644
+--- a/services/network/proxy_resolving_client_socket.h
++++ b/services/network/proxy_resolving_client_socket.h
+@@ -14,6 +14,7 @@
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "brave/net/proxy_resolution/container_proxy_policy.h"
+ #include "net/base/host_port_pair.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/network_anonymization_key.h"
+@@ -58,7 +59,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingClientSocket
+       const GURL& url,
+       const net::NetworkAnonymizationKey& network_anonymization_key,
+       bool use_tls,
+-      const net::ConnectJobFactory* connect_job_factory);
++      const net::ConnectJobFactory* connect_job_factory,
++      brave::WebRtcProxy webrtc_proxy = nullptr);
+ 
+   ProxyResolvingClientSocket(const ProxyResolvingClientSocket&) = delete;
+   ProxyResolvingClientSocket& operator=(const ProxyResolvingClientSocket&) =
+@@ -138,6 +140,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingClientSocket
+   const GURL url_;
+   const net::NetworkAnonymizationKey network_anonymization_key_;
+   const bool use_tls_;
++  const brave::WebRtcProxy webrtc_proxy_;
+ 
+   net::NetLogWithSource net_log_;
+ 
+diff --git a/services/network/proxy_resolving_client_socket_factory.cc b/services/network/proxy_resolving_client_socket_factory.cc
+index 3e73bbe08..b814f4af7 100644
+--- a/services/network/proxy_resolving_client_socket_factory.cc
++++ b/services/network/proxy_resolving_client_socket_factory.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "services/network/proxy_resolving_client_socket_factory.h"
+ 
++#include <utility>
++
+ #include "base/check.h"
+ #include "base/time/time.h"
+ #include "net/base/ip_address.h"
+@@ -15,8 +17,10 @@
+ namespace network {
+ 
+ ProxyResolvingClientSocketFactory::ProxyResolvingClientSocketFactory(
+-    net::URLRequestContext* request_context)
+-    : request_context_(request_context) {
++    net::URLRequestContext* request_context,
++    brave::WebRtcProxy webrtc_proxy)
++    : webrtc_proxy_(std::move(webrtc_proxy)),
++      request_context_(request_context) {
+   DCHECK(request_context);
+ 
+   net::HttpNetworkSessionContext session_context;
+@@ -110,7 +114,8 @@ ProxyResolvingClientSocketFactory::CreateSocket(
+   network_session_->http_auth_cache()->CopyProxyEntriesFrom(*other_auth_cache);
+   return std::make_unique<ProxyResolvingClientSocket>(
+       network_session_.get(), common_connect_job_params_.get(), url,
+-      network_anonymization_key, use_tls, connect_job_factory_.get());
++      network_anonymization_key, use_tls, connect_job_factory_.get(),
++      webrtc_proxy_);
+ }
+ 
+ }  // namespace network
+diff --git a/services/network/proxy_resolving_client_socket_factory.h b/services/network/proxy_resolving_client_socket_factory.h
+index 43b80e510..1366c25de 100644
+--- a/services/network/proxy_resolving_client_socket_factory.h
++++ b/services/network/proxy_resolving_client_socket_factory.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/component_export.h"
+ #include "base/memory/raw_ptr.h"
++#include "brave/net/proxy_resolution/container_proxy_policy.h"
+ #include "net/socket/connect_job_factory.h"
+ #include "net/ssl/ssl_config.h"
+ #include "url/gurl.h"
+@@ -30,7 +31,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingClientSocketFactory {
+   // network session params with |request_context|, but keeps separate socket
+   // pools by instantiating and owning a separate |network_session_|.
+   explicit ProxyResolvingClientSocketFactory(
+-      net::URLRequestContext* request_context);
++      net::URLRequestContext* request_context,
++      brave::WebRtcProxy webrtc_proxy = nullptr);
+ 
+   ProxyResolvingClientSocketFactory(const ProxyResolvingClientSocketFactory&) =
+       delete;
+@@ -60,6 +62,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingClientSocketFactory {
+       bool use_tls);
+ 
+  private:
++  const brave::WebRtcProxy webrtc_proxy_;
+   std::unique_ptr<net::HttpNetworkSession> network_session_;
+   std::unique_ptr<net::CommonConnectJobParams> common_connect_job_params_;
+   raw_ptr<net::URLRequestContext> request_context_;

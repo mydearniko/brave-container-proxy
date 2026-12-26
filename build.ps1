@@ -64,6 +64,26 @@ function Test-GitApply {
   }
 }
 
+# The two repositories are pinned and synced together. Only reverse the exact
+# patch recorded by this build; never reset local changes in either checkout.
+function Sync-SourcePatch {
+  param([string]$RepoDir, [string]$Patch, [string]$RecordedPatch)
+  if (Test-GitApply $RepoDir @('--reverse', '--check', '--', $Patch)) {
+    Write-Log "Already applied: $Patch"
+    return
+  }
+  if (Test-Path -LiteralPath $RecordedPatch -PathType Leaf) {
+    if (-not (Test-GitApply $RepoDir @('-R', '--check', '--', $RecordedPatch))) {
+      throw "Recorded patch does not reverse cleanly in $RepoDir; refusing to discard local changes."
+    }
+    Invoke-Native git @('-C', $RepoDir, 'apply', '-R', '--', $RecordedPatch)
+    Remove-Item -LiteralPath $RecordedPatch -Force
+  }
+  Invoke-Native git @('-C', $RepoDir, 'apply', '--check', '--', $Patch)
+  Invoke-Native git @('-C', $RepoDir, 'apply', '--', $Patch)
+  Copy-Item -LiteralPath $Patch -Destination $RecordedPatch -Force
+}
+
 function Add-GitEnvConfig {
   param([string]$Key, [string]$Value)
   $count = 0
@@ -169,6 +189,7 @@ try {
     throw "Start script not found: $StartScriptPath"
   }
   $patchFull = (Resolve-Path -LiteralPath $PatchPath).ProviderPath
+  $chromiumPatch = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'chromium.patch')).ProviderPath
   $startFull = (Resolve-Path -LiteralPath $StartScriptPath).ProviderPath
 
   # Default BaseDir: D:\ when present, otherwise the system drive root. Never require D:.
@@ -354,25 +375,8 @@ try {
     } | ConvertTo-Json | Set-Content -LiteralPath $markerPath -Encoding UTF8
   }
 
-  # Patch handling never resets or cleans the checkout and never discards local edits.
-  $appliedPatchFile = Join-Path $buildRoot 'applied-brave.patch'
-  if (Test-GitApply $braveDir @('--reverse', '--check', '--', $patchFull)) {
-    Write-Log 'Current brave.patch is already applied unchanged; keeping it.'
-  }
-  else {
-    if (Test-Path -LiteralPath $appliedPatchFile -PathType Leaf) {
-      if (-not (Test-GitApply $braveDir @('-R', '--check', '--', $appliedPatchFile))) {
-        throw "Recorded previous patch does not reverse cleanly in $braveDir (local edits?); refusing to discard local changes."
-      }
-      Invoke-Native git @('-C', $braveDir, 'apply', '-R', '--', $appliedPatchFile)
-      Remove-Item -LiteralPath $appliedPatchFile -Force
-      Write-Log 'Safely reversed previously recorded exact patch.'
-    }
-    Invoke-Native git @('-C', $braveDir, 'apply', '--check', '--', $patchFull)
-    Invoke-Native git @('-C', $braveDir, 'apply', '--', $patchFull)
-    Copy-Item -LiteralPath $patchFull -Destination $appliedPatchFile -Force
-    Write-Log 'Applied current brave.patch in src/brave and recorded exact copy.'
-  }
+  Sync-SourcePatch $braveDir $patchFull (Join-Path $buildRoot 'applied-brave.patch')
+  Sync-SourcePatch $srcDir $chromiumPatch (Join-Path $buildRoot 'applied-chromium.patch')
   if ($SyncOnly) { return }
 
   if ($Snapshot -and $Shard -le 0 -and !$GraphOnly) {
