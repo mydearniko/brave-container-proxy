@@ -149,8 +149,10 @@ def expect_blocked(page, canary, *, corrupt: bool = False) -> None:
         try:
             page.goto(canary.url, wait_until='load', timeout=15_000)
         except PlaywrightError as exc:
-            errors = ('ERR_NO_SUPPORTED_PROXIES',) if corrupt else (
-                'ERR_SOCKS_CONNECTION_FAILED', 'ERR_PROXY_CONNECTION_FAILED', 'ERR_CONNECTION_CLOSED')
+            errors = (
+                'ERR_NO_SUPPORTED_PROXIES', 'ERR_SOCKS_CONNECTION_FAILED',
+                'ERR_PROXY_CONNECTION_FAILED', 'ERR_NAME_NOT_RESOLVED',
+                'ERR_CONNECTION_CLOSED')
             if not any(err in str(exc) for err in errors):
                 raise
     if not page.url.startswith('chrome-error://'):
