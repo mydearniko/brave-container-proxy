@@ -2,6 +2,11 @@ name: Build Brave Containers
 run-name: Brave Windows - part ${{ inputs.part }}
 
 on:
+  workflow_call:
+    inputs:
+      shard:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       resume_run:
@@ -18,7 +23,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: windows-x64
+  group: windows-x64-${{ inputs.shard || 'full' }}
   cancel-in-progress: false
 
 jobs:
@@ -29,6 +34,7 @@ jobs:
     env:
       DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
       SNAPSHOT: C:\brave-build
+      SHARD: ${{ inputs.shard }}
     steps:
       - name: Checkout workflow repo
         uses: actions/checkout@v4
@@ -144,11 +150,30 @@ jobs:
         timeout-minutes: 300
         run: |
           $ErrorActionPreference = 'Stop'
-          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT
+          $index = if ($env:SHARD) { [int]$env:SHARD } else { -1 }
+          & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -Shard $index
+
+      - name: Save distributed compiler outputs
+        id: objects
+        if: ${{ !cancelled() && inputs.shard != '' && steps.compile.outcome != 'skipped' }}
+        shell: pwsh
+        run: |
+          python shard.py save D:\bc-ae3cd857c10b\src\out\Static $env:SHARD $env:SNAPSHOT
+          if ($LASTEXITCODE) { throw 'Archiving distributed objects failed' }
+
+      - name: Upload distributed compiler outputs
+        if: ${{ !cancelled() && steps.objects.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: objects-${{ inputs.shard }}
+          path: ${{ env.SNAPSHOT }}
+          retention-days: 2
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Save Siso state and build products after interruption
         id: save
-        if: ${{ failure() && steps.compile.outcome == 'failure' }}
+        if: ${{ failure() && inputs.shard == '' && steps.compile.outcome == 'failure' }}
         shell: pwsh
         run: |
           Set-Location D:\bc-ae3cd857c10b\src\out
@@ -170,6 +195,7 @@ jobs:
           compression-level: 0
 
       - name: Smoke test expanded BraveContainers.zip
+        if: inputs.shard == ''
         id: smoke
         shell: powershell
         run: |
@@ -205,7 +231,7 @@ jobs:
           }
 
       - name: Upload BraveContainers.zip
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.shard == '' && steps.compile.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.smoke.outcome == 'success' && 'BraveContainers' || 'UNVERIFIED-BraveContainers' }}

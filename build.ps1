@@ -3,6 +3,8 @@ param(
   [ValidateSet('hosted', 'self-hosted')]
   [string]$RunnerKind = 'self-hosted',
   [string]$Snapshot = '',
+  [ValidateRange(-1, 17)]
+  [int]$Shard = -1,
 
   [string]$BaseDir = '',
 
@@ -290,7 +292,7 @@ try {
     Write-Log 'Applied current brave.patch in src/brave and recorded exact copy.'
   }
 
-  if ($Snapshot) {
+  if ($Snapshot -and $Shard -le 0) {
     $archivePath = Join-Path $Snapshot 'Static.7z'
     $manifestPath = Join-Path $Snapshot 'inputs.jsonl'
     New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
@@ -305,10 +307,18 @@ try {
 
   # Non-official Static build with minimal debug info (symbol_level 0 still emits a
   # minimal linker PDB on Windows via compiler:no_symbols, so :copy_pdb succeeds).
+  $outDir = Join-Path $srcDir 'out\Static'
+  $target = 'brave:create_dist_zips'
+  if ($Shard -ge 0) {
+    # Generate the real release graph and let Brave configure the toolchain.
+    $target = 'build:branding_buildflags'
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    Invoke-Native python @((Join-Path $PSScriptRoot 'shard.py'), 'init', $outDir)
+  }
   $buildArgs = @(
     '-C', $braveDir,
     'run', 'build', 'Static',
-    '--target=brave:create_dist_zips',
+    "--target=$target",
     '--channel', 'nightly',
     '--skip_signing',
     '--gn', 'symbol_level:0',
@@ -318,6 +328,12 @@ try {
     '--gn', 'is_component_build:false'
   )
   Invoke-Native $pnpm $buildArgs
+  if ($Shard -ge 0) {
+    Invoke-Native python @((Join-Path $PSScriptRoot 'shard.py'), 'plan', $outDir, "$Shard")
+    $buildArgs = $buildArgs -replace '^--target=.*$', '--target=bc_shard'
+    Invoke-Native $pnpm ($buildArgs + @('--ninja', 'f:bc-shard.ninja'))
+    return
+  }
 
   # Exact dist zip name from GN's generated version (non-official builds may zero patch).
   $versionGniPath = Join-Path $braveDir 'build\version.gni'
@@ -328,7 +344,6 @@ try {
   else {
     throw "Could not read brave_version from $versionGniPath"
   }
-  $outDir = Join-Path (Join-Path $srcDir 'out') 'Static'
   $distDir = Join-Path $outDir 'dist'
   $builtZip = Join-Path $distDir ("brave-v" + $braveVersion + "-win32-x64.zip")
   $builtItem = Get-Item -LiteralPath $builtZip -ErrorAction Stop

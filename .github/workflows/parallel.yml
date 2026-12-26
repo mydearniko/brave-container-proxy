@@ -1,0 +1,26 @@
+name: Compile Windows objects in parallel
+run-name: Brave Windows objects ${{ inputs.shards }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: JSON list of compiler shards (0 is the link baseline)
+        default: '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compile:
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    uses: ./.github/workflows/build.yml
+    with:
+      shard: ${{ format('{0}', matrix.shard) }}
