@@ -161,8 +161,9 @@ def expect_blocked(page, canary) -> None:
         marker = page.locator('body').inner_text().strip()
         if marker not in ('DIRECT', 'AUTH_ALPHA', 'AUTH_BETA', 'UNEXPECTED_ANONYMOUS'):
             marker = 'unknown'
+        partition = page.evaluate("localStorage.getItem('testContainer')")
         raise AssertionError(f'Expected a network failure, got HTTP {response.status if response else None}, '
-                             f'route={marker}, direct hits={canary.hits - before}')
+                             f'route={marker}, partition={partition}, direct hits={canary.hits - before}')
     if not page.url.startswith('chrome-error://'):
         raise AssertionError(f'Unexpected error document after {failure}: {page.url}')
     if canary.hits != before:
@@ -248,6 +249,8 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             a, b = find_restored(ctx, canary.url + '#authA', canary.url + '#authB')
             a.bring_to_front(); body_has(a, 'AUTH_ALPHA')
             b.bring_to_front(); body_has(b, 'AUTH_BETA')
+            a.evaluate("localStorage.setItem('testContainer', 'A')")
+            b.evaluate("localStorage.setItem('testContainer', 'B')")
             settings = ctx.new_page(); open_settings(settings)
             expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
             edit_proxy(settings, name_b, good_b, '')
@@ -256,6 +259,10 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
             if canary.hits != baseline + 1:
                 raise AssertionError('Unexpected direct access after restart or removal')
             print('PASS: encrypted persistence, restored routes, explicit removal only', flush=True)
+            # Do not let a restored, intentionally direct tab hit the canary
+            # during the next launch or be mistaken for the new CLI tab.
+            a.close()
+            b.close()
         finally:
             ctx.close()
 
@@ -272,9 +279,14 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
         entry['dpapi'] = entries[1]['dpapi']
         prefs_path.write_text(json.dumps(prefs), encoding='utf-8')
         attempts = server.attempts
-        ctx = launch(pw, brave_exe, udd)
+        ctx = launch(pw, brave_exe, udd, netlog=netlog)
         try:
-            a = cli_open(ctx, brave_exe, udd, name_a, canary.url)
+            settings = ctx.pages[0]
+            open_settings(settings)
+            expect(row_proxy(settings, name_a)).to_have_attribute('title', displayed(good_a))
+            a = cli_open(ctx, brave_exe, udd, name_a, canary.url + '?copied')
+            expect(a).to_have_url(re.compile(r'^chrome-error://|\?copied$'))
+            a.wait_for_load_state()
             expect_blocked(a, canary)
             if server.attempts != attempts:
                 raise AssertionError('Copied credentials reached the SOCKS server')
@@ -282,11 +294,13 @@ def check_auth(pw, brave_exe: str, udd: str, canary) -> None:
                 raise AssertionError('Unreadable credentials fell back to DIRECT')
         finally:
             ctx.close()
-            saved = json.loads(prefs_path.read_text(encoding='utf-8'))
-            actual = saved['brave']['containers']['proxies'].get(ids[name_a])
-            if actual != entry:
-                raise AssertionError('Browser did not retain the copied test entry; '
-                                     f'original restored={actual == entries[0]}, missing={actual is None}')
+            if sys.exc_info()[0] is not None:
+                events = netlog.read_text(encoding='utf-8')
+                print(f'DIAG: invalid proxy in network log={"invalid.invalid" in events}, '
+                      f'direct hits={canary.hits - baseline - 1}, SOCKS attempts={server.attempts - attempts}', flush=True)
+        saved = json.loads(prefs_path.read_text(encoding='utf-8'))
+        if saved['brave']['containers']['proxies'].get(ids[name_a]) != entry:
+            raise AssertionError('Browser did not retain the copied test entry')
         print('PASS: copied credential blob blocked', flush=True)
 
 def run_smoke(brave_exe: str) -> None:
