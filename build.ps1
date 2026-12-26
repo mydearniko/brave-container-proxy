@@ -4,6 +4,7 @@ param(
   [string]$RunnerKind = 'self-hosted',
   [string]$Snapshot = '',
   [string]$ObjectParts = '',
+  [switch]$GraphOnly,
   [ValidateRange(-1, 17)]
   [int]$Shard = -1,
 
@@ -293,7 +294,7 @@ try {
     Write-Log 'Applied current brave.patch in src/brave and recorded exact copy.'
   }
 
-  if ($Snapshot -and $Shard -le 0) {
+  if ($Snapshot -and $Shard -le 0 -and !$GraphOnly) {
     $archivePath = Join-Path $Snapshot 'Static.7z'
     $manifestPath = Join-Path $Snapshot 'inputs.jsonl'
     New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
@@ -312,7 +313,7 @@ try {
   # minimal linker PDB on Windows via compiler:no_symbols, so :copy_pdb succeeds).
   $outDir = Join-Path $srcDir 'out\Static'
   $target = 'brave:create_dist_zips'
-  if ($Shard -ge 0) {
+  if ($Shard -ge 0 -or $GraphOnly) {
     # Generate the real release graph and let Brave configure the toolchain.
     $target = 'build:branding_buildflags'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -331,6 +332,10 @@ try {
     '--gn', 'is_component_build:false'
   )
   Invoke-Native $pnpm $buildArgs
+  if ($GraphOnly) {
+    Invoke-Native python @((Join-Path $PSScriptRoot 'shard.py'), 'graph', $outDir, $Snapshot)
+    return
+  }
   if ($Shard -ge 0) {
     Invoke-Native python @((Join-Path $PSScriptRoot 'shard.py'), 'plan', $outDir, "$Shard")
     $buildArgs = $buildArgs -replace '^--target=.*$', '--target=bc_shard'

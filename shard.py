@@ -1,5 +1,6 @@
 """Compile disjoint slices of the actual Brave Ninja graph with normal Siso rules."""
 
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -37,13 +38,28 @@ def plan(lines):
     return objects
 
 
-def generate(out, index):
+def query(out):
     src = out.parents[1]
     siso = next((src / 'third_party/siso').rglob('siso.exe'))
     with subprocess.Popen([siso, 'query', 'graph', '-C', out], cwd=src, stdout=subprocess.PIPE) as proc:
-        objects = plan(proc.stdout)
+        for line in proc.stdout:
+            yield line
         if proc.wait():
             raise RuntimeError('Siso graph query failed')
+
+
+def export_graph(out, dest):
+    # Keep only paths and rule names, never compiler command lines or environment.
+    dest.mkdir(parents=True, exist_ok=True)
+    with gzip.open(dest / 'graph.jsonl.gz', 'wt', encoding='utf-8', compresslevel=1) as f:
+        for line in query(out):
+            row = json.loads(line)
+            f.write(json.dumps({k: v for k, v in row.items() if k in ('output', 'rule')
+                                or k.endswith(('outputs', 'inputs'))}) + '\n')
+
+
+def generate(out, index):
+    objects = plan(query(out))
     if len(objects) < COUNT:
         raise ValueError('Not enough objects in release graph')
     selected = objects[index::COUNT]
@@ -89,6 +105,8 @@ if __name__ == '__main__':
         # Select the versioned protobuf log instead of the legacy Ninja format.
         with (out / '.siso_deps').open('xb') as f:
             f.write(DEPS_HEADER)
+    elif cmd == 'graph':
+        export_graph(out, Path(args[0]))
     elif cmd == 'plan':
         generate(out, int(args[0]))
     elif cmd == 'save':

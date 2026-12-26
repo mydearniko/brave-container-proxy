@@ -190,19 +190,23 @@ jobs:
         timeout-minutes: 300
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:SHARD -eq 'graph') {
+            & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -GraphOnly
+            exit $LASTEXITCODE
+          }
           $index = if ($env:SHARD) { [int]$env:SHARD } else { -1 }
           & .\build.ps1 -RunnerKind hosted -BaseDir 'D:\' -Snapshot $env:SNAPSHOT -Shard $index -ObjectParts $env:OBJECT_PARTS
 
       - name: Save distributed compiler outputs
         id: objects
-        if: ${{ !cancelled() && inputs.shard != '' && steps.compile.outcome != 'skipped' }}
+        if: ${{ !cancelled() && inputs.shard != '' && inputs.shard != 'graph' && steps.compile.outcome != 'skipped' }}
         shell: pwsh
         run: |
           python shard.py save D:\bc-ae3cd857c10b\src\out\Static $env:SHARD $env:SNAPSHOT
           if ($LASTEXITCODE) { throw 'Archiving distributed objects failed' }
 
       - name: Upload distributed compiler outputs
-        if: ${{ !cancelled() && steps.objects.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.objects.outcome == 'success' || (inputs.shard == 'graph' && steps.compile.outcome == 'success')) }}
         uses: actions/upload-artifact@v4
         with:
           name: objects-${{ inputs.shard }}
